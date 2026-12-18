@@ -32,6 +32,7 @@ from graphify.extractors.pascal_forms import extract_delphi_form, extract_lazaru
 from graphify.extractors.powershell import extract_powershell, extract_powershell_manifest
 from graphify.extractors.r import extract_r
 from graphify.extractors.razor import extract_razor
+from graphify.extractors.renpy import extract_renpy
 from graphify.extractors.rust import extract_rust
 from graphify.extractors.sln import extract_sln
 from graphify.extractors.solidity import extract_solidity
@@ -69,6 +70,7 @@ LANGUAGE_EXTRACTORS: dict[str, Callable[[Path], dict]] = {
     "powershell_manifest": extract_powershell_manifest,
     "r": extract_r,
     "razor": extract_razor,
+    "renpy": extract_renpy,
     "rust": extract_rust,
     "sln": extract_sln,
     "solidity": extract_solidity,

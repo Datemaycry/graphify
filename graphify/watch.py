@@ -4028,6 +4028,12 @@ def _rebuild_code_inner(
             print(f"error: {exc}", file=sys.stderr)
             return False
 
+        # Ren'Py references: an unchanged caller is not re-extracted, so its
+        # resolved edge must follow a changed/removed/duplicated target label.
+        # Re-run the (idempotent) resolver on the merged nodes and edges.
+        from graphify.extract import _resolve_renpy_label_targets
+        _resolve_renpy_label_targets(result["nodes"], result["edges"])
+
         # The equality skips below compare parsed data, not layout; an existing
         # multi-line graph.json must still be rewritten compact (#3413).
         legacy_layout = existing_graph.exists() and not _is_single_line(existing_graph)

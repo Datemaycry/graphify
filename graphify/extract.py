@@ -97,6 +97,7 @@ from graphify.extractors.powershell import extract_powershell, extract_powershel
 from graphify.extractors.r import extract_r, resolve_r_sourced_calls  # noqa: F401
 from graphify.extractors.razor import extract_razor  # noqa: F401
 from graphify.extractors.robot import extract_robot  # noqa: F401
+from graphify.extractors.renpy import extract_renpy  # noqa: F401
 from graphify.extractors.rust import extract_rust  # noqa: F401
 from graphify.extractors.sln import extract_sln  # noqa: F401
 from graphify.extractors.solidity import (  # noqa: F401
@@ -10947,6 +10948,76 @@ def _resolve_elixir_import_targets(
         e["target"] = target_nid
 
 
+def _resolve_renpy_label_targets(
+    all_nodes: list[dict],
+    all_edges: list[dict],
+) -> None:
+    """Materialise Ren'Py ``jump``/``call`` edges from per-node references.
+
+    extract_renpy mints a label's own id from its file stem and emits each
+    reference as a placeholder edge carrying the written name
+    (``renpy_target``). This pass moves every such reference onto its source
+    node (``_renpy_refs``, persisted in graph.json) and then rebuilds the edges
+    from those references: exactly one label of that name among ``all_nodes`` ->
+    one edge onto it; zero (absent) or 2+ (ambiguous) -> NO edge, no stub node:
+    a resolved link must never be shown for a target the static pass could not
+    pin down.
+
+    Keeping the references on the node, not only the edges, is what makes this
+    correct on ``graphify update``: an unchanged caller is not re-extracted and
+    a merge with the previous graph drops an edge whose target vanished, so the
+    edge alone cannot come back when a label is restored or a duplicate is
+    removed. The pass is idempotent and also runs on the merged graph (watch.py).
+    A reference from the file node to a label of its own file (statement before
+    any label) yields no edge, so it cannot overwrite that file's ``contains``.
+    """
+    from graphify.extractors.renpy import RENPY_REF_CONTEXTS
+
+    node_by_id: dict[str, dict] = {}
+    candidates: dict[str, list[dict]] = {}
+    for n in all_nodes:
+        nid = n.get("id")
+        if nid in node_by_id:
+            continue
+        node_by_id[nid] = n
+        if n.get("_renpy_label"):
+            candidates.setdefault(str(n.get("label")), []).append(n)
+
+    keep: list[dict] = []
+    for e in all_edges:
+        if e.get("context") not in RENPY_REF_CONTEXTS or not e.get("renpy_target"):
+            keep.append(e)
+            continue
+        src = node_by_id.get(e.get("source"))
+        if src is None:
+            continue
+        ref = {"name": e["renpy_target"], "relation": e.get("relation"),
+               "context": e.get("context"), "line": e.get("source_location")}
+        refs = src.setdefault("_renpy_refs", [])
+        if not any(r["name"] == ref["name"] and r["context"] == ref["context"] for r in refs):
+            refs.append(ref)
+
+    existing = {(e.get("source"), e.get("target"), e.get("context")) for e in keep}
+    for n in all_nodes:
+        for ref in n.get("_renpy_refs") or ():
+            found = candidates.get(ref["name"], [])
+            if len(found) != 1:
+                continue
+            target = found[0]
+            if (target.get("source_file") == n.get("source_file")
+                    and n["id"] == _make_id(str(n.get("source_file")))):
+                continue
+            key = (n["id"], target["id"], ref["context"])
+            if key in existing:
+                continue
+            existing.add(key)
+            keep.append({"source": n["id"], "target": target["id"], "relation": ref["relation"],
+                         "confidence": "EXTRACTED", "source_file": n.get("source_file"),
+                         "source_location": ref.get("line"), "context": ref["context"],
+                         "renpy_target": ref["name"], "weight": 1.0})
+    all_edges[:] = keep
+
+
 def _resolve_elixir_qualified_calls(
     per_file: list[dict],
     all_nodes: list[dict],
@@ -12640,6 +12711,7 @@ _DISPATCH: dict[str, Any] = {
     ".cshtml": extract_razor,
     ".robot": extract_robot,
     ".resource": extract_robot,
+    ".rpy": extract_renpy,
     ".cls": extract_apex,
     ".trigger": extract_apex,
 }
@@ -14670,6 +14742,7 @@ def extract(
     # JVM name resolution: Java and Kotlin share one package/type namespace.
     # Run before the Kotlin-only resolver and before call evidence is built.
     _resolve_jvm_references(per_file, paths, all_nodes, all_edges)
+    _resolve_renpy_label_targets(_with_resolution_context(all_nodes, resolution_context_nodes), all_edges)
 
     # Kotlin import targets (#2526): rewrite each `imports` edge from the bare
     # last-segment id to the node its written FQN names, via the per-file

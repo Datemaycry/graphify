@@ -3412,6 +3412,34 @@ def build_merge(
         # Other deleted records and edges stay until the normal prune below:
         # it needs their connectivity to identify newly orphaned import stubs.
 
+    # Ren'Py jump/call edges are derived from per-node references against the
+    # whole corpus, and an unchanged caller is not re-extracted. Re-derive them
+    # on the merged node set so a changed, removed, restored or duplicated
+    # label (or a changed caller of an unchanged label) gives the same edges
+    # as a full build. No-op unless a Ren'Py label is present.
+    _renpy_chunks = list(new_chunks)
+    # Deleted sources are pruned only after the build below: their labels must
+    # not count as candidates (a removed duplicate would stay "ambiguous").
+    _all_nodes = [
+        n for n in (*existing_nodes, *(n for ch in _renpy_chunks for n in ch.get("nodes", [])))
+        if not (prune_sources and isinstance(n, dict) and _prune_match(n.get("source_file")))
+    ]
+    if any(isinstance(n, dict) and (n.get("_renpy_label") or n.get("_renpy_refs")) for n in _all_nodes):
+        from graphify.extract import _resolve_renpy_label_targets
+        from graphify.extractors.renpy import RENPY_REF_CONTEXTS
+
+        def _is_renpy_edge(e: dict) -> bool:
+            return isinstance(e, dict) and e.get("context") in RENPY_REF_CONTEXTS
+
+        _all_edges = [*existing_edges, *(e for ch in _renpy_chunks for e in ch.get("edges", []))]
+        _resolve_renpy_label_targets(_all_nodes, _all_edges)
+        _renpy_edges = [e for e in _all_edges if _is_renpy_edge(e)]
+        existing_edges = [e for e in existing_edges if not _is_renpy_edge(e)]
+        new_chunks = [
+            {**ch, "edges": [e for e in ch.get("edges", []) if not _is_renpy_edge(e)]}
+            for ch in _renpy_chunks
+        ] + ([{"nodes": [], "edges": _renpy_edges}] if _renpy_edges else [])
+
     base = (
         [{"nodes": existing_nodes, "edges": existing_edges, "hyperedges": carried_hyperedges}]
         if had_graph else []
