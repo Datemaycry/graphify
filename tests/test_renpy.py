@@ -470,3 +470,136 @@ def test_utf8_bom_does_not_hide_the_first_label(tmp_path):
     assert [n["source_location"] for n in first] == ["L1"]
     assert ("start", "calls", "first_scene") in _edge_set(r)
     assert ("start", "jumps_to", "first_scene") in _edge_set(r)
+
+
+# ---------------------------------------------------------------------------
+# Named menus: `menu name:` is a global jump target (a label just before the
+# menu); an anonymous `menu:` creates none. Same resolution as labels.
+# ---------------------------------------------------------------------------
+
+_MENU_FILES = {
+    "a.rpy": "label start:\n    jump choose_path\n    jump hub\n    jump anon_nothing\n",
+    "b.rpy": ('label hub:\n    menu choose_path:\n        "A":\n            jump hub\n'
+              '    menu:\n        "B":\n            return\n'),
+}
+
+
+def test_jump_resolves_to_a_named_menu_in_another_file_with_file_and_line(tmp_path):
+    r = _extract_files(tmp_path, _MENU_FILES)
+    menus = _node(r, "choose_path")
+    assert [(n["source_file"].split("/")[-1], n["source_location"]) for n in menus] == [
+        ("b.rpy", f"L{_line_of_text(tmp_path, 'b.rpy', 'menu choose_path:')}")]
+    assert menus[0].get("_renpy_label")
+    assert ("start", "jumps_to", "choose_path") in _edge_set(r)       # cross-file
+    assert ("start", "jumps_to", "hub") in _edge_set(r)               # labels unaffected
+
+
+def test_anonymous_menu_creates_no_named_target(tmp_path):
+    r = _extract_files(tmp_path, _MENU_FILES)
+    assert {n["label"] for n in r["nodes"] if n.get("_renpy_label")} == {"start", "hub", "choose_path"}
+    assert not any(t == "anon_nothing" for _, _, t in _edge_set(r))   # absent: no link
+
+
+def test_named_menu_ambiguous_with_a_label_or_another_menu_stays_unlinked(tmp_path):
+    r = _extract_files(tmp_path, {
+        "a.rpy": "label start:\n    jump dup_name\n    jump dup_menu\n",
+        "b.rpy": "label dup_name:\n    return\n\nlabel x:\n    menu dup_menu:\n        \"o\":\n            return\n",
+        "c.rpy": "label y:\n    menu dup_name:\n        \"o\":\n            return\n    menu dup_menu:\n        \"p\":\n            return\n"})
+    targets = {t for s, _, t in _edge_set(r) if s == "start"}
+    assert targets == set()                                           # both names ambiguous
+
+
+def test_menu_inside_testcase_or_python_blocks_is_not_a_target(tmp_path):
+    r = _extract_files(tmp_path, {
+        "a.rpy": "label start:\n    jump ghost_menu\n",
+        "b.rpy": "testcase t:\n    menu ghost_menu:\n        pass\n\ninit python:\n    menu ghost_menu:\n        pass\n"})
+    assert _node(r, "ghost_menu") == []
+    assert not any(t == "ghost_menu" for _, _, t in _edge_set(r))
+
+
+def test_named_menu_follows_update_and_incremental_extract(tmp_path):
+    root = tmp_path / "p"
+    _write(root, _MENU_FILES)
+    _cli(root, "extract", ".", "--code-only")
+    # change only the caller: link to the menu of the unchanged file survives
+    _write(root, {"a.rpy": _MENU_FILES["a.rpy"] + "\nlabel more:\n    jump choose_path\n"})
+    edges = _update_and_compare(root, tmp_path, "menu_update")
+    assert ("a.rpy", "start", "jumps_to", "b.rpy", "choose_path") in edges
+    # rename the menu: the old link disappears
+    _write(root, {"b.rpy": _MENU_FILES["b.rpy"].replace("menu choose_path:", "menu renamed_path:")})
+    edges = _extract_and_compare(root, tmp_path, "menu_ren")
+    assert not any(t[1] == "choose_path" for _, t in edges)
+    # restore: it comes back
+    _write(root, {"b.rpy": _MENU_FILES["b.rpy"]})
+    assert (("a.rpy", "start"), ("b.rpy", "choose_path")) in _extract_and_compare(root, tmp_path, "menu_back")
+
+
+# ---------------------------------------------------------------------------
+# A named menu is an entry point: the jumps of its choices leave from the menu
+# node, and statements after the menu block go back to the enclosing label.
+# ---------------------------------------------------------------------------
+
+_FLOW_FILES = {
+    "a.rpy": "label start:\n    jump choose\n",
+    "b.rpy": ('label hub:\n    menu choose:\n        "Go":\n            jump fin\n'
+              '        "Stay":\n            jump hub\n    jump after_menu\n\n'
+              'label after_menu:\n    return\n\nlabel fin:\n    return\n'),
+}
+
+
+def _reachable_path(root_or_result, src: str, dst: str):
+    """Shortest directed path of Ren'Py edges from label `src` to `dst` in graph.json."""
+    g = root_or_result
+    lab = {n["id"]: n["label"] for n in g["nodes"] if n.get("_renpy_label")}
+    adj: dict = {}
+    for e in g["links"]:
+        if not _is_renpy(e):
+            continue
+        s, t = e.get("_src", e["source"]), e.get("_tgt", e["target"])
+        adj.setdefault(s, set()).add(t)
+        if e.get("reverse_call"):
+            adj.setdefault(t, set()).add(s)
+    start = next(i for i, l in lab.items() if l == src)
+    queue, seen = [[start]], {start}
+    while queue:
+        path = queue.pop(0)
+        if lab.get(path[-1]) == dst:
+            return [lab[i] for i in path]
+        for nxt in sorted(adj.get(path[-1], ())):
+            if nxt not in seen:
+                seen.add(nxt)
+                queue.append(path + [nxt])
+    return None
+
+
+def test_choice_jumps_leave_from_the_named_menu_and_the_path_is_complete(tmp_path):
+    root = tmp_path / "p"
+    _write(root, _FLOW_FILES)
+    _cli(root, "extract", ".", "--code-only")
+    g = _graph_json(root)
+    assert _reachable_path(g, "start", "fin") == ["start", "choose", "fin"]
+    lab = {n["id"]: n["label"] for n in g["nodes"]}
+    edges = {(lab[e.get("_src", e["source"])], lab[e.get("_tgt", e["target"])])
+             for e in g["links"] if _is_renpy(e)}
+    assert {("start", "choose"), ("choose", "fin"), ("choose", "hub")} <= edges
+    # the statement after the menu block belongs to the enclosing label, not the menu
+    assert ("hub", "after_menu") in edges and ("choose", "after_menu") not in edges
+    assert ("hub", "fin") not in edges and ("hub", "hub") not in edges
+
+
+def test_anonymous_menu_choices_still_belong_to_the_enclosing_label(tmp_path):
+    r = _extract_files(tmp_path, {
+        "a.rpy": 'label start:\n    menu:\n        "x":\n            jump fin\n    jump after\n\nlabel fin:\n    return\n\nlabel after:\n    return\n'})
+    assert {("start", "jumps_to", "fin"), ("start", "jumps_to", "after")} <= _edge_set(r)
+
+
+def test_menu_attribution_is_stable_through_update_and_incremental_extract(tmp_path):
+    root = tmp_path / "p"
+    _write(root, _FLOW_FILES)
+    _cli(root, "extract", ".", "--code-only")
+    _write(root, {"a.rpy": _FLOW_FILES["a.rpy"] + "\nlabel more:\n    return\n"})
+    _update_and_compare(root, tmp_path, "flow_update")
+    _write(root, {"a.rpy": _FLOW_FILES["a.rpy"] + "\nlabel more2:\n    return\n"})
+    edges = _extract_and_compare(root, tmp_path, "flow_extract")
+    assert (("b.rpy", "choose"), ("b.rpy", "fin")) in edges
+    assert (("b.rpy", "choose"), ("b.rpy", "after_menu")) not in edges

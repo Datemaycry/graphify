@@ -5,6 +5,12 @@ anything. Scope of this batch:
 
 * ``label name:`` / ``label name(args):`` with a *global* name -> a node
   carrying its file and 1-based line (``source_location="L<n>"``).
+* ``menu name:`` -> the same kind of node (Ren'Py makes it a label just before
+  the menu), at the menu's declaration line; resolved like any label, so a name
+  shared with a label or another menu is ambiguous. ``menu:`` creates none.
+  The jumps/calls written in a named menu's block leave from the menu node
+  (``start -> menu -> fin``); after the block they leave from the enclosing
+  label again. An anonymous menu's choices stay with the enclosing label.
 * ``jump name`` and ``call name[(args)] [from x]`` with a static, global target
   -> a ``calls`` edge from the enclosing label (or the file node before the
   first label); ``context`` says which statement it came from
@@ -16,7 +22,7 @@ opener's indentation or less (so the script resumes at the right level):
 testcase, not a label) and ``screen`` (a ``label _("x"):`` there is a widget).
 A leading UTF-8 BOM is dropped so a label on line 1 is still seen. Indented
 labels in ``example`` blocks are real labels and are kept. ``style``,
-``transform`` and named menus are not handled yet.
+``transform`` are not handled yet.
 
 Left out on purpose: local labels (``.name``), ``jump expression`` /
 ``call expression``, ``call screen``, ``call ... from`` label creation,
@@ -57,12 +63,15 @@ RENPY_REF_CONTEXTS = ("renpy_jump", "renpy_call")
 
 _NAME = r"[^\W\d]\w*"  # global name: no dot, so local labels never match
 _LABEL_RE = re.compile(rf"^label\s+({_NAME})\s*(?:\([^)]*\))?\s*(?:hide\s*)?:$")
+# `menu name:` is a global jump target (a label placed just before the menu).
+# An anonymous `menu:` or `menu (args):` has no name and creates no target.
+_MENU_RE = re.compile(rf"^menu\s+({_NAME})\s*(?:\([^)]*\))?\s*:$")
 _JUMP_RE = re.compile(rf"^jump\s+({_NAME})$")
 _CALL_RE = re.compile(rf"^call\s+({_NAME})\s*(?:\(.*\))?\s*(?:from\s+{_NAME})?$")
 # Blocks written in another language than Ren'Py script: their lines must never
 # be read as statements (a screen `label _("x"):` widget, a testcase `call x`).
-# Only python, testcase/testsuite and screen are skipped; style, transform and
-# named menus are deliberately left alone.
+# Only python, testcase/testsuite and screen are skipped; style and transform
+# are deliberately left alone.
 _PYTHON_BLOCK_RE = re.compile(r"^(?:init(?:\s+-?\d+)?\s+)?python\b[^:]*:$")
 _FOREIGN_BLOCK_RE = re.compile(
     rf"^(?:testcase|testsuite)\s+{_NAME}\s*:$|^screen\s+{_NAME}\b.*:$"
@@ -135,6 +144,10 @@ def extract_renpy(path: Path) -> dict:
     in_triple: str | None = None
     skip_indent: int | None = None  # indent of the foreign block being skipped
     label_counts: dict[str, int] = {}
+    # Open named menus: (indent of the `menu name:` line, context to restore).
+    # Inside the block, statements belong to the menu node (its choices' jumps
+    # leave from it); at or below its indent, back to the enclosing context.
+    menu_stack: list[tuple[int, str]] = []
 
     for lineno, raw in enumerate(src.split("\n"), 1):
         code, in_triple_next = _strip_comment(raw, in_triple)
@@ -155,7 +168,14 @@ def extract_renpy(path: Path) -> dict:
             skip_indent = indent
             continue
 
+        while menu_stack and indent <= menu_stack[-1][0]:
+            current = menu_stack.pop()[1]
+
         m = _LABEL_RE.match(text)
+        is_menu = False
+        if not m:
+            m = _MENU_RE.match(text)
+            is_menu = m is not None
         if m:
             name = m.group(1)
             count = label_counts.get(name, 0)
@@ -169,6 +189,8 @@ def extract_renpy(path: Path) -> dict:
                 edges.append({"source": file_nid, "target": nid, "relation": "contains",
                               "confidence": "EXTRACTED", "source_file": str_path,
                               "source_location": f"L{lineno}", "weight": 1.0})
+            if is_menu:
+                menu_stack.append((indent, current))
             current = nid
             continue
 
