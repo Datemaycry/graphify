@@ -381,3 +381,92 @@ def test_incremental_extract_keeps_the_reverse_direction_of_a_mutual_pair(tmp_pa
     _write(root, {"a.rpy": "label a:\n    jump b\n\nlabel zz:\n    return\n"})
     edges = _extract_and_compare(root, tmp_path, "mutual")
     assert {(s[1], t[1]) for s, t in edges} == {("a", "b"), ("b", "a")}
+
+
+# ---------------------------------------------------------------------------
+# Defects found on a real corpus (Ren'Py Nexus vendored tutorials):
+# testcase / screen blocks are other languages, and a UTF-8 BOM hid a label.
+# ---------------------------------------------------------------------------
+
+def _extract_files(tmp_path: Path, files: dict):
+    paths = []
+    root = tmp_path / "proj"
+    for rel, content in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(content if isinstance(content, bytes) else content.encode("utf-8"))
+        paths.append(p)
+    return extract(sorted(paths), cache_root=tmp_path / "cache")
+
+
+def _node(result, label, source_suffix=None):
+    return [n for n in result["nodes"]
+            if n["label"] == label and (source_suffix is None or n["source_file"].endswith(source_suffix))]
+
+
+def test_testcase_call_makes_no_link_and_no_pending_reference(tmp_path):
+    r = _extract_files(tmp_path, {
+        "game.rpy": "label bar:\n    return\n\nlabel foo:\n    return\n",
+        "tc.rpy": ("testcase foo:\n    call bar\n    jump bar\n    click until label bar\n\n"
+                   "testsuite all:\n    testcase inner:\n        call foo\n\n"
+                   "label after:\n    call bar\n    return\n"),
+    })
+    edges = _edge_set(r)
+    assert ("after", "calls", "bar") in edges                       # resumes after the block
+    assert not any(s == "tc.rpy" for s, _, _ in edges)               # nothing leaves the testcase blocks
+    assert {t for _, _, t in edges} == {"bar"}                        # only the real call after the block
+    refs = [(n["label"], ref["name"], ref["line"]) for n in r["nodes"] for ref in n.get("_renpy_refs", [])]
+    assert refs == [("after", "bar", f"L{_line_of_text(tmp_path, 'tc.rpy', 'call bar', 2)}")]
+
+
+def _line_of_text(tmp_path: Path, rel: str, needle: str, nth: int = 1) -> int:
+    seen = 0
+    for i, line in enumerate((tmp_path / "proj" / rel).read_text(encoding="utf-8").splitlines(), 1):
+        if line.strip() == needle:
+            seen += 1
+            if seen == nth:
+                return i
+    raise AssertionError(needle)
+
+
+def test_screen_label_widget_creates_no_label_and_keeps_the_file_node(tmp_path):
+    r = _extract_files(tmp_path, {"screens.rpy": (
+        'screen confirm(message):\n    frame:\n        vbox:\n'
+        '            label _(message):\n                style "confirm_prompt"\n'
+        '            label title\n\n'
+        'label real_one:\n    jump real_two\n\nlabel real_two:\n    return\n')})
+    assert _node(r, "_") == []                                      # no phantom label
+    files = [n for n in r["nodes"] if n["label"] == "screens.rpy"]
+    assert len(files) == 1 and not files[0].get("_renpy_label")     # file node survives, unclobbered
+    assert {n["label"] for n in r["nodes"] if n.get("_renpy_label")} == {"real_one", "real_two"}
+    assert ("real_one", "jumps_to", "real_two") in _edge_set(r)     # resumed after the screen
+
+
+def test_blocks_resume_at_the_right_indentation_and_example_labels_are_kept(tmp_path):
+    r = _extract_files(tmp_path, {"t.rpy": (
+        'example demo:\n'
+        '    screen imagemap_example():\n'
+        '        label _("x"):\n'
+        '            style "s"\n'
+        '    label inside_example:\n'
+        '        jump after_example\n'
+        '    testcase hidden:\n'
+        '        call after_example\n'
+        '    label second_inside:\n'
+        '        return\n'
+        'label after_example:\n    return\n')})
+    got = {n["label"] for n in r["nodes"] if n.get("_renpy_label")}
+    assert got == {"inside_example", "second_inside", "after_example"}
+    edges = _edge_set(r)
+    assert ("inside_example", "jumps_to", "after_example") in edges
+    assert not any(s == "second_inside" or s == "inside_example" and k == "calls" for s, k, _ in edges)
+
+
+def test_utf8_bom_does_not_hide_the_first_label(tmp_path):
+    r = _extract_files(tmp_path, {
+        "first.rpy": b"\xef\xbb\xbflabel first_scene:\n    return\n",
+        "caller.rpy": "label start:\n    call first_scene\n    jump first_scene\n"})
+    first = _node(r, "first_scene")
+    assert [n["source_location"] for n in first] == ["L1"]
+    assert ("start", "calls", "first_scene") in _edge_set(r)
+    assert ("start", "jumps_to", "first_scene") in _edge_set(r)

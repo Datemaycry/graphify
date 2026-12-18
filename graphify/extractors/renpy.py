@@ -10,6 +10,14 @@ anything. Scope of this batch:
   first label); ``context`` says which statement it came from
   (``renpy_jump`` or ``renpy_call``).
 
+Blocks written in another language are skipped up to the next line at the
+opener's indentation or less (so the script resumes at the right level):
+``python:``/``init python:``, ``testcase``/``testsuite`` (their ``call x`` runs a
+testcase, not a label) and ``screen`` (a ``label _("x"):`` there is a widget).
+A leading UTF-8 BOM is dropped so a label on line 1 is still seen. Indented
+labels in ``example`` blocks are real labels and are kept. ``style``,
+``transform`` and named menus are not handled yet.
+
 Left out on purpose: local labels (``.name``), ``jump expression`` /
 ``call expression``, ``call screen``, ``call ... from`` label creation,
 ``renpy.jump()``-style calls in Python, menus and screens as graph entities.
@@ -51,7 +59,14 @@ _NAME = r"[^\W\d]\w*"  # global name: no dot, so local labels never match
 _LABEL_RE = re.compile(rf"^label\s+({_NAME})\s*(?:\([^)]*\))?\s*(?:hide\s*)?:$")
 _JUMP_RE = re.compile(rf"^jump\s+({_NAME})$")
 _CALL_RE = re.compile(rf"^call\s+({_NAME})\s*(?:\(.*\))?\s*(?:from\s+{_NAME})?$")
+# Blocks written in another language than Ren'Py script: their lines must never
+# be read as statements (a screen `label _("x"):` widget, a testcase `call x`).
+# Only python, testcase/testsuite and screen are skipped; style, transform and
+# named menus are deliberately left alone.
 _PYTHON_BLOCK_RE = re.compile(r"^(?:init(?:\s+-?\d+)?\s+)?python\b[^:]*:$")
+_FOREIGN_BLOCK_RE = re.compile(
+    rf"^(?:testcase|testsuite)\s+{_NAME}\s*:$|^screen\s+{_NAME}\b.*:$"
+)
 _NOT_LABELS = frozenset({"expression", "screen"})  # dynamic / non-label forms
 
 
@@ -104,6 +119,9 @@ def extract_renpy(path: Path) -> dict:
     except OSError:
         return {"nodes": [], "edges": [], "error": f"cannot read {path}"}
 
+    if src.startswith("\ufeff"):  # UTF-8 BOM: not part of the first statement
+        src = src[1:]
+
     stem = _file_stem(path)
     str_path = str(path)
     file_nid = _make_id(str_path)
@@ -115,7 +133,7 @@ def extract_renpy(path: Path) -> dict:
 
     current = file_nid
     in_triple: str | None = None
-    python_indent: int | None = None
+    skip_indent: int | None = None  # indent of the foreign block being skipped
     label_counts: dict[str, int] = {}
 
     for lineno, raw in enumerate(src.split("\n"), 1):
@@ -129,12 +147,12 @@ def extract_renpy(path: Path) -> dict:
             continue
         indent = len(code[: len(code) - len(code.lstrip())].expandtabs(8))
 
-        if python_indent is not None:
-            if indent > python_indent:
-                continue  # inside a python: block, never a Ren'Py statement
-            python_indent = None
-        if _PYTHON_BLOCK_RE.match(text):
-            python_indent = indent
+        if skip_indent is not None:
+            if indent > skip_indent:
+                continue  # inside a foreign-language block, never a Ren'Py statement
+            skip_indent = None  # back at (or above) the opener's level: script again
+        if _PYTHON_BLOCK_RE.match(text) or _FOREIGN_BLOCK_RE.match(text):
+            skip_indent = indent
             continue
 
         m = _LABEL_RE.match(text)
