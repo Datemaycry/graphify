@@ -4,7 +4,41 @@ from types import SimpleNamespace
 
 import pytest
 
-from graphify.renpy_project import project_graph
+from graphify.renpy_project import compare_sites, project_graph
+
+
+def test_update_reuses_compiled_bytes_and_resolves_links_again(tmp_path):
+    game = tmp_path / "game"
+    game.mkdir()
+    script = game / "start.rpy"
+    script.write_text("label start:\n    jump compiled\n", encoding="utf-8")
+    (game / "compiled.rpyc").write_bytes(b"RENPY RPC2 synthetic")
+    calls = []
+
+    def decompile(data):
+        calls.append(data)
+        return "label compiled:\n    return\n"
+
+    output = tmp_path / "result.json"
+    options = dict(nexus_commit="fixture", update=True)
+    original = project_graph(game, output, decompile, None, **options)
+    revision = output.stat().st_mtime_ns
+    assert project_graph(game, output, decompile, None, **options) == original
+    assert output.stat().st_mtime_ns == revision
+    script.write_text("label start:\n    return\n", encoding="utf-8")
+    project_graph(game, output, decompile, None, **options)
+    assert len(calls) == 1
+    graph = json.loads(output.read_text(encoding="utf-8"))
+    assert not any(edge.get("context") == "renpy_jump" for edge in graph.get("links", graph.get("edges", [])))
+
+
+def test_comparison_requires_identical_projected_bytes():
+    graph = {"nodes": [], "renpy_projection": {"scripts": {
+        "script.rpy": {"projected_sha256": "actual", "kind": "rpyc_rpc2"},
+    }}}
+    with pytest.raises(ValueError, match="fingerprints"):
+        compare_sites(graph, {"source_files": {"script.rpy": "different"}})
+    assert compare_sites(graph, {"source_files": {"script.rpy": "actual"}})["verified_scripts"] == 1
 
 
 def test_archived_loose_and_compiled_scripts_keep_separate_origins(tmp_path):

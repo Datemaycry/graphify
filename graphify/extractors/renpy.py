@@ -3,7 +3,7 @@
 Static text analysis only; no Ren'Py runtime, no ``.rpyc``/RPA, never executes
 anything. Scope of this batch:
 
-* ``label name:`` / ``label name(args):`` with a *global* name -> a node
+* ``label name:`` / ``label name(args):`` -> a node
   carrying its file and 1-based line (``source_location="L<n>"``).
 * ``menu name:`` -> the same kind of node (Ren'Py makes it a label just before
   the menu), at the menu's declaration line; resolved like any label, so a name
@@ -11,7 +11,7 @@ anything. Scope of this batch:
   The jumps/calls written in a named menu's block leave from the menu node
   (``start -> menu -> fin``); after the block they leave from the enclosing
   label again. An anonymous menu's choices stay with the enclosing label.
-* ``jump name`` and ``call name[(args)] [from x]`` with a static, global target
+* ``jump name`` and ``call name[(args)] [from x]`` with a static target
   -> a ``calls`` edge from the enclosing label (or the file node before the
   first label); ``context`` says which statement it came from
   (``renpy_jump`` or ``renpy_call``).
@@ -25,7 +25,7 @@ A leading UTF-8 BOM is dropped so a label on line 1 is still seen. Indented
 labels in ``example`` blocks are real labels and are kept. ``style``,
 ``transform`` are not handled yet.
 
-Left out on purpose: local labels (``.name``), runtime targets of dynamic
+Local names are qualified with the current global label. Left out on purpose: runtime targets of dynamic
 expressions, ``call ... from`` label creation and Python ``renpy.jump()`` calls.
 
 Cross-file resolution cannot happen here (one file at a time). Label nodes use
@@ -65,13 +65,14 @@ RENPY_SCREEN_CONTEXTS = ("renpy_call_screen", "renpy_show_screen", "renpy_use_sc
 RENPY_IMAGE_CONTEXTS = ("renpy_scene", "renpy_show")
 RENPY_ASSET_CONTEXTS = (*RENPY_SCREEN_CONTEXTS, *RENPY_IMAGE_CONTEXTS, "renpy_play")
 
-_NAME = r"[^\W\d]\w*"  # global name: no dot, so local labels never match
-_LABEL_RE = re.compile(rf"^label\s+({_NAME})\s*(?:\([^)]*\))?\s*(?:hide\s*)?:$")
+_NAME = r"[^\W\d]\w*"
+_LABEL_NAME = rf"(?:{_NAME}(?:\.{_NAME})?|\.{_NAME})"
+_LABEL_RE = re.compile(rf"^label\s+({_LABEL_NAME})\s*(?:\([^)]*\))?\s*(?:hide\s*)?:$")
 # `menu name:` is a global jump target (a label placed just before the menu).
 # An anonymous `menu:` or `menu (args):` has no name and creates no target.
 _MENU_RE = re.compile(rf"^menu\s+({_NAME})\s*(?:\([^)]*\))?\s*:$")
-_JUMP_RE = re.compile(rf"^jump\s+({_NAME})$")
-_CALL_RE = re.compile(rf"^call\s+({_NAME})\s*(?:\(.*\))?\s*(?:from\s+{_NAME})?$")
+_JUMP_RE = re.compile(rf"^jump\s+({_LABEL_NAME})$")
+_CALL_RE = re.compile(rf"^call\s+({_LABEL_NAME})\s*(?:\(.*\))?\s*(?:from\s+{_NAME})?$")
 # Blocks written in another language than Ren'Py script: their lines must never
 # be read as statements (a screen `label _("x"):` widget, a testcase `call x`).
 # Only python, testcase/testsuite and screen are skipped; style and transform
@@ -183,6 +184,7 @@ def extract_renpy(path: Path) -> dict:
     seen_edges: set[tuple] = set()
 
     current = file_nid
+    global_label = ""
     in_triple: str | None = None
     skip_indent: int | None = None  # indent of the foreign block being skipped
     screen_owner: str | None = None
@@ -268,9 +270,16 @@ def extract_renpy(path: Path) -> dict:
             is_menu = m is not None
         if m:
             name = m.group(1)
+            if name.startswith("."):
+                name = global_label + name
+            owner, dot, _ = name.partition(".")
+            if dot and (not owner or owner != global_label):
+                continue
+            if not is_menu and not dot:
+                global_label = name
             count = label_counts.get(name, 0)
             label_counts[name] = count + 1
-            nid = _make_id(stem, name) if count == 0 else _make_id(stem, name, f"L{lineno}")
+            nid = _make_id(stem, name, f"L{lineno}") if dot or count else _make_id(stem, name)
             if nid not in seen_ids:
                 seen_ids.add(nid)
                 nodes.append({"id": nid, "label": name, "file_type": "code",
@@ -313,6 +322,8 @@ def extract_renpy(path: Path) -> dict:
                 name = _literal(m.group(1))
             else:
                 name = m.group(1)
+                if context in RENPY_REF_CONTEXTS and name.startswith("."):
+                    name = global_label + name if global_label else None
             if name and name not in _NOT_LABELS:
                 target = (name, relation, context)
             elif context == "renpy_play" or (

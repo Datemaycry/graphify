@@ -50,6 +50,27 @@ def test_rpy_is_classified_and_has_an_extractor():
     assert _get_extractor(SCRIPT) is not None
 
 
+def test_local_labels_resolve_with_their_global_scope(tmp_path):
+    script = tmp_path / "scopes.rpy"
+    script.write_text(
+        "label start:\n    jump .scene\n"
+        "label .scene:\n    call next.scene\n"
+        "label next:\n    jump .scene\n"
+        "label next.scene:\n    return\n"
+        "label next_scene:\n    return\n",
+        encoding="utf-8",
+    )
+    result = extract([script], cache_root=tmp_path)
+    assert _edge_set(result) == {
+        ("start", "jumps_to", "start.scene"),
+        ("start.scene", "calls", "next.scene"),
+        ("next", "jumps_to", "next.scene"),
+    }
+    assert {node["label"] for node in _label_nodes(result)} == {
+        "start", "start.scene", "next", "next.scene", "next_scene",
+    }
+
+
 def test_labels_are_nodes_with_file_and_line(tmp_path):
     r = _graph(tmp_path)
     labels = {(n["label"], n["source_file"].split("/")[-1], n["source_location"])

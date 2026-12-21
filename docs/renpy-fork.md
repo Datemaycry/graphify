@@ -4,7 +4,7 @@ Installer le fork depuis son dépôt avec l’interpréteur Python 3.14.6 et les
 
 ```text
 uv sync --locked --extra watch --group dev
-uv run --no-sync python -m pytest -q tests/test_renpy.py tests/test_renpy_project.py tests/test_renpy_rpa.py
+uv run --no-sync python -m pytest -q tests/test_renpy.py tests/test_renpy_project.py tests/test_renpy_projection.py tests/test_renpy_rpa.py
 uv run --no-sync python scripts/renpy-archive-smoke.py
 ```
 
@@ -32,6 +32,16 @@ python -m graphify.renpy_project --nexus <checkout-nexus> project <dossier-game>
 
 Le dossier `game` est lu seulement et la sortie doit être nouvelle et extérieure. Pour un même chemin logique, les sources `.rpy` ont priorité sur les fichiers compilés. Plusieurs sources au même niveau de priorité sont signalées comme ambiguës et écartées. Chaque nœud exporté indique le chemin physique relatif au jeu, l’entrée interne éventuelle, l’empreinte des octets lus et l’origine de sa ligne.
 
-La matrice des 28 paires RPC2 retrouve les 85 labels ou menus du texte sur les mêmes lignes, avec deux labels supplémentaires dans le texte reconstitué. Les 25 sauts et 28 appels statiques concordent. Les écrans et leurs inclusions sont incomplets (81 déclarations sur 127 et 5 `use` sur 33). Le graphe compilé est donc limité aux labels, menus, sauts et appels statiques. Les lignes sont indiquées comme reconstituées. Le contenu audio et graphique n’est pas projeté, et ces références ne sont pas présentées comme vérifiées.
+La matrice des paires RPC2 mesure les lignes concordantes avec les originaux. Les écrans et leurs inclusions sont incomplets (81 déclarations sur 127 et 5 `use` sur 33 lors de la recette initiale). Le graphe compilé est limité aux labels, y compris les labels locaux qualifiés, aux menus et aux sauts et appels statiques. Les lignes sont indiquées comme reconstituées. Le contenu audio et graphique n’est pas projeté.
 
-Cette projection régénère un nouveau JSON. `watch` et les mises à jour incrémentales du fork s’appliquent aux graphes natifs, avec scripts libres et ressources RPA indexées.
+Pour rafraîchir la projection, utiliser une sortie dédiée dès la première génération.
+
+```text
+python -m graphify.renpy_project --nexus <checkout-nexus> project <dossier-game> <projection.json> --update
+python -m graphify.renpy_project --nexus <checkout-nexus> project <dossier-game> <projection.json> --watch
+python -m graphify.renpy_project --nexus <checkout-nexus> project <dossier-game> <projection.json> --update --compare-nexus
+```
+
+`--watch` vérifie les entrées toutes les cinq secondes. Quand les scripts n’ont pas changé, le JSON reste identique. Pour un checkout Nexus épinglé, le dossier adjacent `projection.json.cache` conserve le texte reconstruit privé. Il peut être supprimé une fois le watcher arrêté. Quand un script change, seuls les compilés dont le cache manque ou diffère sont reconstruits. Les liens sont recalculés sur tout le corpus pour retirer ceux qui ont perdu leur cible. Les anciennes projections sans identifiant de projet doivent être recréées dans un nouveau fichier.
+
+`--compare-nexus` demande les dépendances du scanner Nexus dans l’environnement Python. La recette utilise le checkout `8bff5e3c4f3f37764956f92a5de42bb616f0f976` avec Pillow 12.3.0 sous Windows. Chaque fichier comparé doit avoir la même empreinte SHA-256 dans les deux outils. Le rapport compare les noms de labels et menus sur tout le corpus et les sites d’appel d’écrans sur les sources originales. Cette mesure porte sur les scripts lus, y compris le texte reconstruit. Elle ne mesure pas le comportement dans le moteur Ren’Py.

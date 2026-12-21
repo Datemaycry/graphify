@@ -10,15 +10,19 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 
 from graphify.extractors.renpy import extract_renpy
+from graphify.paths import write_json_atomic
 from graphify.renpy_rpa import normalize_asset_path
+from graphify.watch import _rebuild_lock
 
 
 SCRIPT_LIMIT = 8 * 1024 * 1024
 PROJECT_LIMIT = 40 * 1024 * 1024
 SCRIPT_EXTENSIONS = {".rpy", ".rpyc"}
 COMPILED_LINKS = {"renpy_jump", "renpy_call"}
+PROJECTION_VERSION = 2
 WINDOWS_DEVICE = re.compile(r"^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)", re.I)
 
 
@@ -88,13 +92,30 @@ def project_sources(root: Path, read_index):
     return grouped, warnings
 
 
-def project_graph(root: Path, output: Path, decompile, read_index, *, nexus_commit: str | None = None) -> dict:
+def project_graph(root: Path, output: Path, decompile, read_index, *, nexus_commit: str | None = None,
+                  update: bool = False, compare=None) -> dict:
     root = root.resolve(strict=True)
     output = output.resolve()
     if output.is_relative_to(root):
         raise ValueError("The output must be outside the game directory.")
-    if output.exists():
+    if update:
+        cache = output.with_name(output.name + ".cache")
+        with _rebuild_lock(cache, blocking=True):
+            return _project_graph(root, output, decompile, read_index, nexus_commit, update, compare)
+    return _project_graph(root, output, decompile, read_index, nexus_commit, update, compare)
+
+
+def _project_graph(root, output, decompile, read_index, nexus_commit, update, compare):
+    if output.exists() and not update:
         raise FileExistsError(output)
+    project_id = sha256(os.fsencode(os.path.normcase(root))).hexdigest()
+    previous = {}
+    if output.exists():
+        previous = json.loads(output.read_text(encoding="utf-8")).get("renpy_projection", {})
+        if previous.get("project_id") != project_id:
+            raise ValueError("This output cannot be updated for the selected game.")
+    cache = output.with_name(output.name + ".cache")
+    previous_scripts = previous.get("scripts", {})
     grouped, warnings = project_sources(root, read_index)
     origins = {}
     skipped = []
@@ -130,11 +151,28 @@ def project_graph(root: Path, output: Path, decompile, read_index, *, nexus_comm
                 if not data.startswith(b"RENPY RPC2"):
                     skipped.append({"script": logical, "reason": "unsupported compiled header"})
                     continue
-                try:
-                    data = decompile(data).encode("utf-8")
-                except Exception as exc:
-                    skipped.append({"script": logical, "reason": type(exc).__name__})
-                    continue
+                old = previous_scripts.get(logical, {})
+                cache_key = sha256(f"{nexus_commit}:{source_hash}".encode()).hexdigest()
+                cached = cache / f"{cache_key}.rpy"
+                recovered = None
+                if update and nexus_commit and old.get("source_sha256") == source_hash:
+                    try:
+                        candidate = bounded_read(cached)
+                    except (OSError, ValueError):
+                        pass
+                    else:
+                        if sha256(candidate).hexdigest() == old.get("projected_sha256"):
+                            recovered = candidate
+                if recovered is None:
+                    try:
+                        recovered = decompile(data).encode("utf-8")
+                    except Exception as exc:
+                        skipped.append({"script": logical, "reason": type(exc).__name__})
+                        continue
+                    if update and nexus_commit and len(recovered) <= SCRIPT_LIMIT:
+                        cache.mkdir(parents=True, exist_ok=True)
+                        cached.write_bytes(recovered)
+                data = recovered
             total += len(data)
             if len(data) > SCRIPT_LIMIT or total > PROJECT_LIMIT:
                 raise ValueError("Projected scripts exceed the size limit.")
@@ -146,10 +184,19 @@ def project_graph(root: Path, output: Path, decompile, read_index, *, nexus_comm
                 "path": physical.relative_to(root).as_posix(),
                 "archive_entry": entry.path if entry else None,
                 "source_sha256": source_hash,
+                "projected_sha256": sha256(data).hexdigest(),
                 "line_origin": "reconstructed" if suffix == ".rpyc" else "source",
             }
         if not origins:
             raise ValueError("No unambiguous supported script was found.")
+        if (
+            previous.get("version") == PROJECTION_VERSION and previous.get("nexus_commit") == nexus_commit
+            and previous_scripts == origins and previous.get("skipped") == skipped
+            and previous.get("unreadable_archives") == warnings
+            and (compare is None) == ("nexus_comparison" not in previous)
+        ):
+            return previous
+        comparison = compare(projected) if compare is not None else None
         env = dict(os.environ, GRAPHIFY_BACKEND="none", PYTHONUTF8="1")
         # A caller may use an editable fork or PYTHONPATH. Resolve relative
         # import roots before the child changes into the projection directory.
@@ -191,10 +238,58 @@ def project_graph(root: Path, output: Path, decompile, read_index, *, nexus_comm
         "compiled_scope": ["labels", "named_menus", "static_jump", "static_call"],
         "resource_inventory_projected": False,
         "nexus_commit": nexus_commit,
+        "project_id": project_id,
+        "version": PROJECTION_VERSION,
     }
-    with output.open("x", encoding="utf-8") as stream:
-        json.dump(graph, stream, ensure_ascii=False, indent=2)
+    if comparison is not None:
+        graph["renpy_projection"]["nexus_comparison"] = compare_sites(graph, comparison)
+    if update:
+        write_json_atomic(output, graph, indent=2)
+        # Retain only cache entries belonging to the current compiled scripts.
+        used = {
+            sha256(f"{nexus_commit}:{origin['source_sha256']}".encode()).hexdigest()
+            for origin in origins.values() if origin["kind"] == "rpyc_rpc2"
+        }
+        for path in cache.glob("*.rpy"):
+            if re.fullmatch(r"[a-f0-9]{64}", path.stem) and path.stem not in used:
+                path.unlink(missing_ok=True)
+    else:
+        with output.open("x", encoding="utf-8") as stream:
+            json.dump(graph, stream, ensure_ascii=False, indent=2)
     return graph["renpy_projection"]
+
+
+def compare_sites(graph: dict, report: dict) -> dict:
+    """Compare facts from the same bytes within each tool's coverage."""
+    origins = graph["renpy_projection"]["scripts"]
+    expected = {path: origin["projected_sha256"] for path, origin in origins.items()}
+    if report.get("source_files") != expected:
+        raise ValueError("Nexus fingerprints differ from the projected sources.")
+    scope = {path for path, origin in origins.items() if origin["kind"] == "rpy"}
+    sites = {
+        (site["source_file"], site["source_location"])
+        for edge in graph.get("links", graph.get("edges", []))
+        if edge.get("relation") == "references_screen"
+        for site in [edge, *edge.get("also_seen", [])]
+        if site.get("source_file") in scope and site.get("source_location")
+    }
+    definitions = Counter(item["screen"] for item in report.get("screen_definitions", []))
+    nexus_sites = {
+        (item["file"], f"L{item['line']}")
+        for item in report.get("screen_references", [])
+        if item["file"] in scope and definitions[item["screen"]] == 1
+    }
+    labels = {node["label"] for node in graph["nodes"] if node.get("_renpy_label")}
+    nexus_labels = set(report.get("all_labels", []))
+    return {
+        "verified_scripts": len(expected), "comparable_source_scripts": len(scope),
+        "shared_labels_or_menus": len(labels & nexus_labels),
+        "graphify_only_labels_or_menus": sorted(labels - nexus_labels),
+        "nexus_only_labels": sorted(nexus_labels - labels),
+        "shared_screen_sites": len(sites & nexus_sites),
+        "graphify_only_screen_sites": len(sites - nexus_sites),
+        "nexus_only_screen_sites": len(nexus_sites - sites),
+    }
 
 
 def coverage_matrix(fixtures: Path, decompile) -> dict:
@@ -239,6 +334,9 @@ def main() -> None:
     project = modes.add_parser("project")
     project.add_argument("game", type=Path)
     project.add_argument("output", type=Path)
+    project.add_argument("--update", action="store_true", help="Refresh this project's existing graph")
+    project.add_argument("--watch", action="store_true", help="Poll for changed scripts until interrupted")
+    project.add_argument("--compare-nexus", action="store_true", help="Compare verified projected source sites")
     matrix = modes.add_parser("matrix")
     matrix.add_argument("fixtures", type=Path)
     args = parser.parse_args()
@@ -248,11 +346,31 @@ def main() -> None:
             ["git", "-C", str(args.nexus.resolve()), "rev-parse", "HEAD"],
             capture_output=True, text=True, timeout=10, check=False,
         )
-        report = project_graph(
-            args.game, args.output, decompile, read_index,
-            nexus_commit=revision.stdout.strip() if revision.returncode == 0 else None,
-        )
-        print(f"{len(report['scripts'])} scripts; {len(report['skipped'])} skipped.")
+        def compare(projected):
+            from core.standalone_analysis import scan_project
+            with tempfile.TemporaryDirectory(prefix="graphify-nexus-") as runtime:
+                return scan_project(projected, Path(runtime))
+
+        while True:
+            before = args.output.stat().st_mtime_ns if args.output.exists() else None
+            try:
+                report = project_graph(
+                    args.game, args.output, decompile, read_index,
+                    nexus_commit=revision.stdout.strip() if revision.returncode == 0 else None,
+                    update=args.update or args.watch, compare=compare if args.compare_nexus else None,
+                )
+                if before != args.output.stat().st_mtime_ns:
+                    print(f"{len(report['scripts'])} scripts; {len(report['skipped'])} skipped.", flush=True)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                if not args.watch:
+                    raise
+                print(str(exc), file=sys.stderr, flush=True)
+            if not args.watch:
+                break
+            try:
+                time.sleep(5)
+            except KeyboardInterrupt:
+                break
     else:
         print(json.dumps(coverage_matrix(args.fixtures, decompile), indent=2))
 
