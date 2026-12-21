@@ -284,6 +284,19 @@ def test_unreadable_archive_leaves_loose_reference_unverified(tmp_path):
     assert ref["status"] == "unverified" and ref["candidates"] == ["audio/theme.ogg", "sound.rpa"]
 
 
+def test_update_after_invalid_archive_does_not_keep_a_confirmed_reference(tmp_path):
+    (tmp_path / "script.rpy").write_text(
+        'label start:\n    play music "audio/theme.ogg"\n', encoding="utf-8",
+    )
+    archive = rpa(tmp_path / "sound.rpa", ["audio/theme.ogg"])
+    assert len(links(graph_of(tmp_path), "references_asset")) == 1
+    archive.write_bytes(b"not an RPA index")
+    updated = graph_of(tmp_path, "update", ".", "--no-cluster")
+    assert not links(updated, "references_asset")
+    (ref,) = [item for node in updated["nodes"] for item in node.get("renpy_unresolved_refs", [])]
+    assert ref["status"] == "unverified"
+
+
 def test_same_archive_and_entry_names_in_two_games_stay_distinct(tmp_path):
     for name in ("first", "second"):
         game = tmp_path / name / "game"

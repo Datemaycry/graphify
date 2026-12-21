@@ -3499,9 +3499,11 @@ def _rebuild_code_inner(
                     else:
                         try:
                             current = rpa_index_signature(read_rpa3_index(archive))
-                        except RpaError:
-                            # Preserve prior results when the index cannot be read.
-                            continue
+                        except RpaError as exc:
+                            if isinstance(exc.__cause__, OSError):
+                                # An I/O failure does not establish a changed index.
+                                continue
+                            current = None
                         if current != signature:
                             changed_archives.add(archive)
             del prior_graph
