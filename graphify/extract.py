@@ -11092,6 +11092,15 @@ def _resolve_renpy_assets(
                 break
         return here
 
+    @functools.cache
+    def archives_in(base: Path) -> tuple[Path, ...]:
+        # All references in this game share the same archive directory.
+        try:
+            return tuple(sorted(p for p in base.glob("*.rpa") if p.is_file()))
+        except OSError:
+            return ()
+
+    @functools.cache
     def find(base: Path, written: str) -> tuple[list[dict], list[str]]:
         """Candidates and unreadable archives under the game's resource root."""
         rel = normalize_asset_path(written)
@@ -11106,12 +11115,8 @@ def _resolve_renpy_assets(
                               "file_type": "image" if Path(rel).suffix.lower() in _RENPY_IMAGE_SUFFIXES else "document"})
         except (OSError, ValueError):
             return [], []
-        try:
-            archive_files = sorted(p for p in base.glob("*.rpa") if p.is_file())
-        except OSError:
-            archive_files = []
         unreadable = []
-        for archive in archive_files:
+        for archive in archives_in(base):
             paths = inner_paths(archive)
             if archives[archive] is None:
                 unreadable.append(os.path.relpath(archive, root).replace(os.sep, "/"))
