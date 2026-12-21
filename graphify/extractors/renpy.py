@@ -1,4 +1,4 @@
-"""Ren'Py ``.rpy`` extractor: global labels and static ``jump``/``call`` (first batch).
+"""Static Ren'Py scripts: labels, named menus, screens and asset references.
 
 Static text analysis only; no Ren'Py runtime, no ``.rpyc``/RPA, never executes
 anything. Scope of this batch:
@@ -19,14 +19,14 @@ anything. Scope of this batch:
 Blocks written in another language are skipped up to the next line at the
 opener's indentation or less (so the script resumes at the right level):
 ``python:``/``init python:``, ``testcase``/``testsuite`` (their ``call x`` runs a
-testcase, not a label) and ``screen`` (a ``label _("x"):`` there is a widget).
+testcase, not a label). Inside a ``screen``, only static ``use`` references
+are read as screen-language statements. A ``label _("x"):`` there is a widget.
 A leading UTF-8 BOM is dropped so a label on line 1 is still seen. Indented
 labels in ``example`` blocks are real labels and are kept. ``style``,
 ``transform`` are not handled yet.
 
-Left out on purpose: local labels (``.name``), ``jump expression`` /
-``call expression``, ``call screen``, ``call ... from`` label creation,
-``renpy.jump()``-style calls in Python, menus and screens as graph entities.
+Left out on purpose: local labels (``.name``), runtime targets of dynamic
+expressions, ``call ... from`` label creation and Python ``renpy.jump()`` calls.
 
 Cross-file resolution cannot happen here (one file at a time). Label nodes use
 the defining file's stem (``_make_id(stem, name)``); a reference carries the
@@ -61,7 +61,9 @@ from graphify.extractors.base import _file_stem, _make_id, _read_source_text
 PLACEHOLDER_PREFIX = "renpy_label"
 RENPY_REF_CONTEXTS = ("renpy_jump", "renpy_call")
 # Screens and assets: resolved by extract._resolve_renpy_assets, never by the label pass.
-RENPY_ASSET_CONTEXTS = ("renpy_call_screen", "renpy_scene", "renpy_play")
+RENPY_SCREEN_CONTEXTS = ("renpy_call_screen", "renpy_show_screen", "renpy_use_screen")
+RENPY_IMAGE_CONTEXTS = ("renpy_scene", "renpy_show")
+RENPY_ASSET_CONTEXTS = (*RENPY_SCREEN_CONTEXTS, *RENPY_IMAGE_CONTEXTS, "renpy_play")
 
 _NAME = r"[^\W\d]\w*"  # global name: no dot, so local labels never match
 _LABEL_RE = re.compile(rf"^label\s+({_NAME})\s*(?:\([^)]*\))?\s*(?:hide\s*)?:$")
@@ -82,9 +84,14 @@ _SCREEN_RE = re.compile(rf"^screen\s+({_NAME})\b.*:$")
 _CALL_SCREEN_RE = re.compile(
     rf"^call\s+screen\s+({_NAME})\s*(?:\(.*\))?(?:\s+nopredict)?(?:\s+with\s+\S.*)?$"
 )
+_SHOW_SCREEN_RE = re.compile(
+    rf"^show\s+screen\s+({_NAME})\s*(?:\(.*\))?(?:\s+(?:as|onlayer|zorder|with)\s+\S.*)?$"
+)
+_USE_SCREEN_RE = re.compile(rf"^use\s+({_NAME})\s*(?:\(.*\))?(?:\s+id\s+\S.*)?\s*:?$")
 _STR = r"""("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')"""
 _IMAGE_RE = re.compile(rf"^image\s+(\S(?:.*?\S)?)\s*=\s*{_STR}$")
 _SCENE_RE = re.compile(r"^scene\s+(.+?)\s*:?$")
+_SHOW_IMAGE_RE = re.compile(r"^show\s+(?!screen\b)(.+?)\s*:?$")
 _SCENE_STOP = frozenset({"at", "with", "as", "behind", "onlayer", "zorder", "expression"})
 _PLAY_RE = re.compile(rf"^(?:play|queue)\s+{_NAME}\s+{_STR}(?:\s+.*)?$")
 _NOT_LABELS = frozenset({"expression", "screen"})  # dynamic / non-label forms
@@ -178,12 +185,32 @@ def extract_renpy(path: Path) -> dict:
     current = file_nid
     in_triple: str | None = None
     skip_indent: int | None = None  # indent of the foreign block being skipped
+    screen_owner: str | None = None
+    screen_python_indent: int | None = None
     label_counts: dict[str, int] = {}
     # Open named menus: (indent of the `menu name:` line, context to restore).
     # Inside the block, statements belong to the menu node (its choices' jumps
     # leave from it); at or below its indent, back to the enclosing context.
     menu_stack: list[tuple[int, str]] = []
     images: list[dict] = []  # static `image name = "path"` declarations of this file
+    dynamic_refs: dict[str, list[dict]] = {}
+
+    def mark_dynamic(source: str, context: str, line: int) -> None:
+        dynamic_refs.setdefault(source, []).append({
+            "status": "unverified", "name": "expression",
+            "context": context, "line": f"L{line}", "candidates": [],
+        })
+
+    def emit(source: str, name: str, relation: str, context: str, line: int) -> None:
+        key = (source, name, context)
+        if context in RENPY_REF_CONTEXTS and key in seen_edges:
+            return
+        seen_edges.add(key)
+        placeholder = placeholder_id(name) if context in RENPY_REF_CONTEXTS else _make_id("renpy_ref", context, name)
+        edges.append({"source": source, "target": placeholder,
+                      "relation": relation, "confidence": "EXTRACTED",
+                      "source_file": str_path, "source_location": f"L{line}",
+                      "context": context, "renpy_target": name, "weight": 1.0})
 
     for lineno, raw in enumerate(src.split("\n"), 1):
         code, in_triple_next = _strip_comment(raw, in_triple)
@@ -199,13 +226,28 @@ def extract_renpy(path: Path) -> dict:
 
         if skip_indent is not None:
             if indent > skip_indent:
+                if screen_owner is not None:
+                    if screen_python_indent is not None and indent <= screen_python_indent:
+                        screen_python_indent = None
+                    if screen_python_indent is None:
+                        if _PYTHON_BLOCK_RE.match(text):
+                            screen_python_indent = indent
+                        else:
+                            use = _USE_SCREEN_RE.match(full)
+                            if use and use.group(1) not in _NOT_LABELS:
+                                emit(screen_owner, use.group(1), "references_screen", "renpy_use_screen", lineno)
+                            elif re.match(r"^use\s+expression\b", text):
+                                mark_dynamic(screen_owner, "renpy_use_screen", lineno)
                 continue  # inside a foreign-language block, never a Ren'Py statement
             skip_indent = None  # back at (or above) the opener's level: script again
+            screen_owner = None
+            screen_python_indent = None
         if _PYTHON_BLOCK_RE.match(text) or _FOREIGN_BLOCK_RE.match(text):
             skip_indent = indent
             sm = _SCREEN_RE.match(text)
             if sm:
                 nid = _make_id(stem, "screen", sm.group(1), f"L{lineno}")
+                screen_owner = nid
                 if nid not in seen_ids:
                     seen_ids.add(nid)
                     nodes.append({"id": nid, "label": sm.group(1), "file_type": "code",
@@ -249,16 +291,23 @@ def extract_renpy(path: Path) -> dict:
                 images.append({"name": " ".join(im.group(1).split()), "path": value, "line": f"L{lineno}"})
             continue
 
+        dynamic_screen = re.match(r"^(call|show)\s+screen\s+expression\b", text)
+        if dynamic_screen:
+            mark_dynamic(current, f"renpy_{dynamic_screen.group(1)}_screen", lineno)
+            continue
+
         target = None
         for regex, relation, context in ((_JUMP_RE, "calls", "renpy_jump"),
                                          (_CALL_SCREEN_RE, "references_screen", "renpy_call_screen"),
+                                         (_SHOW_SCREEN_RE, "references_screen", "renpy_show_screen"),
                                          (_CALL_RE, "calls", "renpy_call"),
                                          (_SCENE_RE, "references_asset", "renpy_scene"),
+                                         (_SHOW_IMAGE_RE, "references_asset", "renpy_show"),
                                          (_PLAY_RE, "references_asset", "renpy_play")):
             m = regex.match(full if context == "renpy_play" else text)
             if not m:
                 continue
-            if context == "renpy_scene":
+            if context in RENPY_IMAGE_CONTEXTS:
                 name = _scene_name(m.group(1))
             elif context == "renpy_play":
                 name = _literal(m.group(1))
@@ -266,20 +315,19 @@ def extract_renpy(path: Path) -> dict:
                 name = m.group(1)
             if name and name not in _NOT_LABELS:
                 target = (name, relation, context)
+            elif context == "renpy_play" or (
+                context in RENPY_IMAGE_CONTEXTS and "expression" in text.split()
+            ):
+                mark_dynamic(current, context, lineno)
             break
         if target is None:
             continue
         name, relation, context = target
-        key = (current, name, context)
-        if key in seen_edges:
-            continue
-        seen_edges.add(key)
-        placeholder = placeholder_id(name) if context in RENPY_REF_CONTEXTS else _make_id("renpy_ref", context, name)
-        edges.append({"source": current, "target": placeholder,
-                      "relation": relation, "confidence": "EXTRACTED",
-                      "source_file": str_path, "source_location": f"L{lineno}",
-                      "context": context, "renpy_target": name, "weight": 1.0})
+        emit(current, name, relation, context, lineno)
 
     if images:
         nodes[0]["_renpy_images"] = images
+    for node in nodes:
+        if node["id"] in dynamic_refs:
+            node["renpy_unresolved_refs"] = dynamic_refs[node["id"]]
     return {"nodes": nodes, "edges": edges}

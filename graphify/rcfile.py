@@ -294,8 +294,8 @@ def cache_salt(path: Path | str) -> str | None:
     different graph under a different extractor — so a ``.inc`` cached as
     Pascal must not be served once the project declares it PHP.
     """
-    active = _active()
-    if not active:
-        return None
-    target = active.get(Path(path).suffix.lower())
-    return f"language={target}" if target else None
+    suffix = Path(path).suffix.lower()
+    target = _active().get(suffix)
+    if target:
+        return f"language={target}"
+    return "renpy=2" if suffix == ".rpy" else None

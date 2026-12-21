@@ -1,4 +1,4 @@
-"""Static, bounded reader for the RPA-3.0 index of a Ren'Py archive.
+"""Static, bounded reader for RPA-2.0 and RPA-3.0 Ren'Py archive indexes.
 
 Only the header line and the compressed index are read: nothing is extracted
 to disk and nothing from the game is executed. The index is a pickle, so it is
@@ -21,6 +21,7 @@ MAX_INDEX = 256 * 1024 * 1024
 MAX_ENTRIES = 1_000_000
 MAX_PATH_LEN = 1024
 _HEADER_RE = re.compile(rb"^RPA-3\.0 ([0-9a-fA-F]{16}) ([0-9a-fA-F]{8})\n$")
+_HEADER_RPA2_RE = re.compile(rb"^RPA-2\.0 ([0-9a-fA-F]{16})\n$")
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _ENTRY_PARTS = (2, 3)  # (offset, length) or (offset, length, prefix)
 
@@ -63,16 +64,20 @@ def normalize_asset_path(value) -> str | None:
 
 
 def read_rpa3_index(path: Path) -> set[str]:
-    """Return the valid inner paths of an RPA-3.0 archive; raise RpaError otherwise."""
+    """Return valid RPA-2.0 or RPA-3.0 paths; raise RpaError otherwise."""
     try:
         with open(path, "rb") as fh:
             size = fh.seek(0, io.SEEK_END)
             fh.seek(0)
             line = fh.readline(64)
             match = _HEADER_RE.match(line)
-            if not match:
-                raise RpaError("not an RPA-3.0 header")
-            index_offset, key = int(match.group(1), 16), int(match.group(2), 16)
+            if match:
+                index_offset, key = int(match.group(1), 16), int(match.group(2), 16)
+            else:
+                match = _HEADER_RPA2_RE.match(line)
+                if not match:
+                    raise RpaError("not an RPA-2.0 or RPA-3.0 header")
+                index_offset, key = int(match.group(1), 16), 0
             if not len(line) <= index_offset < size:
                 raise RpaError("index offset out of bounds")
             if size - index_offset > MAX_COMPRESSED_INDEX:

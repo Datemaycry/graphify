@@ -27,6 +27,19 @@ def test_reads_only_valid_inner_paths(tmp_path):
     assert names == {"audio/a.ogg"}
 
 
+def test_rpa2_index_reads_only_in_bounds_entries(tmp_path):
+    header = b"RPA-2.0 %016x\n"
+    start = len(header % 0)
+    payload = b"OggS"
+    index = {
+        "audio/ok.ogg": [(start, len(payload))],
+        "audio/beyond.ogg": [(start, len(payload) + 1)],
+    }
+    archive = tmp_path / "legacy.rpa"
+    archive.write_bytes(header % (start + len(payload)) + payload + zlib.compress(pickle.dumps(index)))
+    assert read_rpa3_index(archive) == {"audio/ok.ogg"}
+
+
 def test_entry_outside_the_data_area_is_refused(tmp_path):
     bad = {"audio/a.ogg": [(10 ** 9 ^ KEY, 4 ^ KEY)], "audio/b.ogg": [(34 ^ KEY, 2 ^ KEY)]}
     assert read_rpa3_index(rpa(tmp_path / "a.rpa", [], index=bad)) == {"audio/b.ogg"}
@@ -256,3 +269,35 @@ def test_loose_audio_under_game_dir_and_call_edge_survive(tmp_path):
     target = next(n for n in graph["nodes"] if n["id"] == asset["target"])
     assert target["source_file"] == "game/audio/t.ogg" and asset["source_file"] == "game/script.rpy"
     assert len([e for e in graph["links"] if e.get("context") == "renpy_jump"]) == 1
+
+
+def test_unreadable_archive_leaves_loose_reference_unverified(tmp_path):
+    (tmp_path / "sound.rpa").write_bytes(b"not an RPA index")
+    (tmp_path / "audio").mkdir()
+    (tmp_path / "audio" / "theme.ogg").write_bytes(b"OggS")
+    (tmp_path / "script.rpy").write_text(
+        'label start:\n    play music "audio/theme.ogg"\n', encoding="utf-8",
+    )
+    graph = graph_of(tmp_path)
+    assert not links(graph, "references_asset")
+    (ref,) = [item for node in graph["nodes"] for item in node.get("renpy_unresolved_refs", [])]
+    assert ref["status"] == "unverified" and ref["candidates"] == ["audio/theme.ogg", "sound.rpa"]
+
+
+def test_same_archive_and_entry_names_in_two_games_stay_distinct(tmp_path):
+    for name in ("first", "second"):
+        game = tmp_path / name / "game"
+        game.mkdir(parents=True)
+        (game / "script.rpy").write_text(
+            'label start:\n    play music "audio/theme.ogg"\n', encoding="utf-8",
+        )
+        rpa(game / "sound.rpa", ["audio/theme.ogg"])
+    graph = graph_of(tmp_path)
+    by_id = {node["id"]: node for node in graph["nodes"]}
+    assert {
+        (edge["source_file"], by_id[edge["target"]]["source_file"])
+        for edge in links(graph, "references_asset")
+    } == {
+        ("first/game/script.rpy", "first/game/sound.rpa"),
+        ("second/game/script.rpy", "second/game/sound.rpa"),
+    }

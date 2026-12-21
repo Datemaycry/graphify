@@ -11045,7 +11045,7 @@ def _resolve_renpy_assets(
     declaration in ``definition_file``/``definition_location``. Idempotent: the
     edges carry ``renpy_target`` and are rebuilt from it on a second run.
     """
-    from graphify.extractors.renpy import RENPY_ASSET_CONTEXTS
+    from graphify.extractors.renpy import RENPY_ASSET_CONTEXTS, RENPY_IMAGE_CONTEXTS, RENPY_SCREEN_CONTEXTS
     from graphify.renpy_rpa import RpaError, normalize_asset_path, read_rpa3_index, rpa_index_signature
 
     pending = [e for e in all_edges if e.get("context") in RENPY_ASSET_CONTEXTS and e.get("renpy_target")]
@@ -11092,11 +11092,11 @@ def _resolve_renpy_assets(
                 break
         return here
 
-    def find(base: Path, written: str) -> dict | None:
-        """The single node for ``written`` under ``base``, or None (absent, ambiguous, invalid)."""
+    def find(base: Path, written: str) -> tuple[list[dict], list[str]]:
+        """Candidates and unreadable archives under the game's resource root."""
         rel = normalize_asset_path(written)
         if rel is None:
-            return None
+            return [], []
         found: list[dict] = []
         loose = base / rel
         try:
@@ -11105,25 +11105,45 @@ def _resolve_renpy_assets(
                 found.append({"id": _make_id(shown), "label": rel, "source_file": str(loose),
                               "file_type": "image" if Path(rel).suffix.lower() in _RENPY_IMAGE_SUFFIXES else "document"})
         except (OSError, ValueError):
-            return None
+            return [], []
         try:
             archive_files = sorted(p for p in base.glob("*.rpa") if p.is_file())
         except OSError:
             archive_files = []
+        unreadable = []
         for archive in archive_files:
-            if rel in inner_paths(archive):
+            paths = inner_paths(archive)
+            if archives[archive] is None:
+                unreadable.append(os.path.relpath(archive, root).replace(os.sep, "/"))
+            if rel in paths:
                 archive_rel = archive.relative_to(base).as_posix()
                 if archive not in archive_signatures:
                     archive_signatures[archive] = rpa_index_signature(inner_paths(archive))
-                found.append({"id": _make_id("rpa", archive_rel, rel), "label": rel, "source_file": str(archive),
+                identity = os.path.relpath(archive, root).replace(os.sep, "/")
+                found.append({"id": _make_id("rpa", identity, rel), "label": rel, "source_file": str(archive),
                               "file_type": "document", "rpa_archive": archive_rel, "rpa_path": rel,
                               "_rpa_index_signature": archive_signatures[archive]})
-        if len(found) != 1:
-            return None
         suffix = Path(rel).suffix.lower()
-        found[0]["asset_kind"] = ("image" if suffix in _RENPY_IMAGE_SUFFIXES
-                                  else "audio" if suffix in _RENPY_AUDIO_SUFFIXES else "file")
-        return found[0]
+        for asset in found:
+            asset["asset_kind"] = ("image" if suffix in _RENPY_IMAGE_SUFFIXES
+                                   else "audio" if suffix in _RENPY_AUDIO_SUFFIXES else "file")
+        return found, unreadable
+
+    def candidate_location(node: dict) -> str:
+        rel = os.path.relpath(absolute(node["source_file"]), root).replace(os.sep, "/")
+        suffix = node.get("rpa_path") or node.get("source_location")
+        return f"{rel}:{suffix}" if suffix else rel
+
+    def unresolved(owner: dict, edge: dict, candidates: list[str], *, unverified: bool = False) -> None:
+        entry = {
+            "status": "unverified" if unverified else "ambiguous" if candidates else "absent",
+            "name": edge["renpy_target"], "context": edge["context"],
+            "file": os.path.relpath(absolute(edge["source_file"]), root).replace(os.sep, "/"),
+            "line": edge["source_location"], "candidates": sorted(candidates),
+        }
+        refs = owner.setdefault("renpy_unresolved_refs", [])
+        if entry not in refs:
+            refs.append(entry)
 
     new_edges: list[dict] = []
     for e in pending:
@@ -11132,25 +11152,33 @@ def _resolve_renpy_assets(
             continue
         name, context = e["renpy_target"], e["context"]
         extra: dict = {}
-        if context == "renpy_call_screen":
+        if context in RENPY_SCREEN_CONTEXTS:
             found = screens.get(name, {})
             if len(found) != 1:
+                unresolved(src, e, [candidate_location(candidate) for candidate in found.values()])
                 continue
             target_id = next(iter(found))
             if target_id == e["source"]:
                 continue
         else:
             written, base_owner = name, absolute(str(e.get("source_file") or src.get("source_file")))
-            if context == "renpy_scene":
+            if context in RENPY_IMAGE_CONTEXTS:
                 options = declared.get(name, [])
                 if len(options) != 1:
+                    unresolved(src, e, [
+                        candidate_location({**owner, "source_location": decl["line"]})
+                        for owner, decl in options
+                    ])
                     continue
                 owner, decl = options[0]
                 written, base_owner = decl["path"], absolute(str(owner.get("source_file")))
                 extra = {"definition_file": owner.get("source_file"), "definition_location": decl["line"]}
-            asset = find(game_dir(base_owner), written)
-            if asset is None:
+            assets, unreadable = find(game_dir(base_owner), written)
+            if len(assets) != 1 or unreadable:
+                unresolved(src, e, [candidate_location(candidate) for candidate in assets] + unreadable,
+                           unverified=bool(unreadable))
                 continue
+            asset = assets[0]
             target_id = asset["id"]
             if target_id not in node_by_id:
                 node_by_id[target_id] = asset

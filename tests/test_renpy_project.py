@@ -71,3 +71,49 @@ def test_renpy_project_with_loose_and_archived_assets(tmp_path):
     assert len(audio) == 1
     assert audio[0]["rpa_archive"] == "sound.rpa"
     assert audio[0]["rpa_path"] == "audio/theme.ogg"
+
+
+def test_static_show_and_use_keep_screen_context(tmp_path):
+    (tmp_path / "screens.rpy").write_text(
+        'screen panel():\n'
+        '    # use fake()\n'
+        '    text "use fake()"\n'
+        '    if True:\n'
+        '        use item("one")\n'
+        '        use item("two")\n'
+        '    use missing()\n'
+        '    use expression chooser\n'
+        'screen item(value):\n'
+        '    pass\n', encoding="utf-8",
+    )
+    (tmp_path / "script.rpy").write_text(
+        'label start:\n'
+        '    show screen panel()\n'
+        '    show screen missing()\n'
+        '    show screen expression chooser\n'
+        '    return\n', encoding="utf-8",
+    )
+    extraction = subprocess.run(
+        [sys.executable, "-m", "graphify", "extract", ".", "--code-only"],
+        cwd=tmp_path, env={**os.environ, "GRAPHIFY_BACKEND": "none"},
+        capture_output=True, text=True, timeout=120, check=False,
+    )
+    assert extraction.returncode == 0, extraction.stdout + extraction.stderr
+    graph = json.loads((tmp_path / "graphify-out" / "graph.json").read_text(encoding="utf-8"))
+    nodes = {node["id"]: node for node in graph["nodes"]}
+    references = {
+        (nodes[edge["source"]]["label"], nodes[edge["target"]]["label"],
+         edge["source_file"], edge["source_location"], edge["context"])
+        for edge in graph["links"] if edge.get("relation") == "references_screen"
+    }
+    assert ("start", "panel", "script.rpy", "L2", "renpy_show_screen") in references
+    uses = [edge for edge in graph["links"] if edge.get("context") == "renpy_use_screen"]
+    assert uses and all(nodes[edge["source"]]["label"] == "panel" for edge in uses)
+    assert {node["label"] for node in nodes.values() if node.get("_renpy_screen")} == {"panel", "item"}
+    unresolved = [ref for node in nodes.values() for ref in node.get("renpy_unresolved_refs", [])]
+    assert {(ref.get("file"), ref["line"], ref["status"], ref["name"]) for ref in unresolved} == {
+        ("screens.rpy", "L7", "absent", "missing"),
+        ("script.rpy", "L3", "absent", "missing"),
+        (None, "L8", "unverified", "expression"),
+        (None, "L4", "unverified", "expression"),
+    }
