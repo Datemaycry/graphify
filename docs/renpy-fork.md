@@ -19,4 +19,19 @@ Le script de recette utilise uniquement des données synthétiques dans un répe
 
 ## Périmètre
 
-La lecture des archives porte sur l’en-tête et l’index borné. Les ressources et scripts situés à l’intérieur des archives restent des données. Les scripts compilés `.rpyc` et les références calculées pendant l’exécution ne sont pas interprétés. Tutoriel 8.2 fournit un corpus d’écrans et de scripts, les cas d’archives sont couverts par des fixtures synthétiques.
+Les commandes principales lisent les en-têtes et les index RPA bornés. Elles résolvent les ressources statiques sans charger leur contenu. Tutoriel 8.2 fournit un corpus d’écrans et de scripts, et les archives de test sont synthétiques.
+
+## Projection des jeux distribués
+
+La commande facultative `renpy_project` lit les scripts libres et les entrées de scripts des archives. Elle utilise le lecteur RPA et le décompilateur vendus dans un checkout local de confiance de Ren’Py Nexus. Les scripts projetés sont temporaires. Graphify fonctionne hors ligne avec le backend désactivé.
+
+```text
+python -m graphify.renpy_project --nexus <checkout-nexus> matrix <checkout-nexus>/vendor/unrpyc/testcases
+python -m graphify.renpy_project --nexus <checkout-nexus> project <dossier-game> <nouveau-graphe.json>
+```
+
+Le dossier `game` est lu seulement et la sortie doit être nouvelle et extérieure. Pour un même chemin logique, les sources `.rpy` ont priorité sur les fichiers compilés. Plusieurs sources au même niveau de priorité sont signalées comme ambiguës et écartées. Chaque nœud exporté indique le chemin physique relatif au jeu, l’entrée interne éventuelle, l’empreinte des octets lus et l’origine de sa ligne.
+
+La matrice des 28 paires RPC2 retrouve les 85 labels ou menus du texte sur les mêmes lignes, avec deux labels supplémentaires dans le texte reconstitué. Les 25 sauts et 28 appels statiques concordent. Les écrans et leurs inclusions sont incomplets (81 déclarations sur 127 et 5 `use` sur 33). Le graphe compilé est donc limité aux labels, menus, sauts et appels statiques. Les lignes sont indiquées comme reconstituées. Le contenu audio et graphique n’est pas projeté, et ces références ne sont pas présentées comme vérifiées.
+
+Cette projection régénère un nouveau JSON. `watch` et les mises à jour incrémentales du fork s’appliquent aux graphes natifs, avec scripts libres et ressources RPA indexées.
