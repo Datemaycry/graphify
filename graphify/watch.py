@@ -1203,8 +1203,12 @@ from graphify.rcfile import (
     set_language_overrides,
 )
 
-_WATCHED_EXTENSIONS = CODE_EXTENSIONS | DOC_EXTENSIONS | PAPER_EXTENSIONS | IMAGE_EXTENSIONS
 _CODE_EXTENSIONS = CODE_EXTENSIONS
+_WATCHED_EXTENSIONS = CODE_EXTENSIONS | DOC_EXTENSIONS | PAPER_EXTENSIONS | IMAGE_EXTENSIONS | {".rpa"}
+
+
+def _is_renpy_archive(path: Path) -> bool:
+    return path.suffix.lower() == ".rpa"
 
 
 def _report_root_label(watch_path: Path) -> str:
@@ -1866,6 +1870,8 @@ def _reconcile_existing_graph(
     full_rebuild: bool,
     deleted_paths: set[str],
     deleted_source_identities: set[str],
+    changed_archives: set[Path] | None = None,
+    refreshed_renpy_assets: set[str] | None = None,
     is_ignored_always: Callable[[Path], bool] | None = None,
     is_ignored_full: Callable[[Path], bool] | None = None,
 ) -> tuple[dict, dict]:
@@ -1926,6 +1932,7 @@ def _reconcile_existing_graph(
         rebuilt_source_identities = {
             source_paths.absolute_identity(str(path), project_root) for path in extract_targets
         }
+        changed_archive_identities = {path.as_posix() for path in (changed_archives or ())}
         node_evicted_source_identities = set(deleted_source_identities)
         hyperedge_evicted_source_identities = set(deleted_source_identities)
         # Deletion evicts edges regardless of tier; re-extraction only owns a
@@ -2174,9 +2181,15 @@ def _reconcile_existing_graph(
             for node in existing.get("nodes", [])
             if (node["id"] not in new_ast_ids
                 or (node.get("_origin") == "semantic" and node.get("source_file")))
+            and node["id"] not in (refreshed_renpy_assets or ())
             and not (
                 _is_ast_tier(node)
                 and (
+                    (
+                        node.get("rpa_archive")
+                        and source_paths.is_evicted(node, changed_archive_identities)
+                    )
+                    or
                     (
                         not node.get("source_file")
                         and (full_rebuild or not code_files)
@@ -2592,6 +2605,7 @@ def _check_shrink(
     *,
     had_explicit_deletions: bool = False,
     rebuilt_sources: "set[str] | None" = None,
+    rebuilt_node_ids: "set[str] | None" = None,
     failed_sources: "set[str] | None" = None,
     deleted_sources: "set[str] | None" = None,
 ) -> bool:
@@ -2703,7 +2717,8 @@ def _check_shrink(
             sf = n.get("source_file")
             if sf and failed_sources and _norm_source_file(sf) in failed_sources:
                 return False
-            return (not sf
+            return (n.get("id") in (rebuilt_node_ids or ())
+                    or not sf
                     or sf in rebuilt_sources
                     or _norm_source_file(sf) in rebuilt_sources)
         if all(_accounted(n) for n in lost):
@@ -2982,13 +2997,13 @@ def _write_build_state(out: Path, state: dict, *, full_clean: bool) -> None:
         pass
 
 
-def _build_state_matches(out: Path, state: dict) -> bool:
+def _build_state_matches(out: Path, state: dict, *, require_full_clean: bool = True) -> bool:
     """True when ``out`` still holds exactly what the last stamped rebuild wrote.
 
     Fails closed on anything it cannot prove: a missing or unreadable stamp, a
     graph.json another writer replaced or partly wrote, a pending HTML re-render,
-    or a last rebuild that was itself incremental (which is never a sound base
-    for skipping a full one).
+    or, by default, a last rebuild that was itself incremental (which is never
+    a sound base for skipping a full one).
     """
     try:
         prev = json.loads((out / _BUILD_STATE_NAME).read_text(encoding="utf-8"))
@@ -3000,7 +3015,7 @@ def _build_state_matches(out: Path, state: dict) -> bool:
         if prev.get(key) != value:
             return False
     # Only a full rebuild leaves a graph a full rebuild could have produced.
-    if prev.get("full_clean") is not True:
+    if require_full_clean and prev.get("full_clean") is not True:
         return False
     try:
         st = (out / "graph.json").stat()
@@ -3425,7 +3440,74 @@ def _rebuild_code_inner(
 
         report_path = out / "GRAPH_REPORT.md"
         report_missing = not no_cluster and not report_path.exists()
-        if changed_paths is None and not force:
+        # RPA nodes come from a side input outside the code manifest. An
+        # archive index can change while every scanned script stays unchanged.
+        removed_archives: set[Path] = set()
+        changed_archives: set[Path] = set()
+        archive_inventory_changed = False
+        refreshed_renpy_assets: set[str] = set()
+        archive_event = any(_is_renpy_archive(path) for path in (changed_paths or ()))
+        if (changed_paths is None or archive_event) and any(p.suffix.lower() == ".rpy" for p in code_files):
+            from graphify.build import _read_existing_graph_json
+            from graphify.renpy_rpa import RpaError, read_rpa3_index, rpa_index_signature
+
+            prior_graph = _read_existing_graph_json(out / "graph.json") or {}
+            # Track the names, not the contents, here. New archives can resolve
+            # a pending reference even when none of the scripts changed.
+            archive_inventory = sorted(
+                os.path.abspath(path) for path in _unclassified
+                if Path(path).suffix.lower() == ".rpa"
+            )
+            _build_state_now["renpy_archives"] = archive_inventory
+            archive_inventory_changed = bool(prior_graph) and (
+                archive_event or not _build_state_matches(
+                    out, {"renpy_archives": archive_inventory}, require_full_clean=False,
+                )
+            )
+            archive_sources = {
+                node.get("source_file"): node.get("_rpa_index_signature")
+                for node in prior_graph.get("nodes", [])
+                if isinstance(node, dict) and node.get("rpa_archive")
+            }
+            if archive_sources or archive_inventory_changed:
+                prior_paths = _StoredSourcePaths(
+                    prior_graph, out=out, project_root=project_root,
+                    watch_root=watch_root, normalize_source=_nsf,
+                )
+                if archive_inventory_changed:
+                    # A second candidate can also invalidate an existing loose
+                    # or archived asset reference. Only revalidate derived nodes.
+                    refreshed_renpy_assets = {
+                        node["id"] for node in prior_graph.get("nodes", [])
+                        if isinstance(node, dict) and node.get("asset_kind")
+                        and _is_ast_tier(node) and prior_paths.in_watch_root(node.get("source_file"))
+                    }
+                for source, signature in archive_sources.items():
+                    identity = prior_paths.identity(source)
+                    if not identity or not prior_paths.in_watch_root(source):
+                        continue
+                    archive = Path(identity)
+                    if archive.suffix.lower() != ".rpa":
+                        continue
+                    try:
+                        archive.stat()
+                    except (FileNotFoundError, NotADirectoryError):
+                        removed_archives.add(archive)
+                    except OSError:
+                        # Lack of access does not establish a deletion.
+                        continue
+                    else:
+                        try:
+                            current = rpa_index_signature(read_rpa3_index(archive))
+                        except RpaError:
+                            # Preserve prior results when the index cannot be read.
+                            continue
+                        if current != signature:
+                            changed_archives.add(archive)
+            del prior_graph
+
+        renpy_inputs_changed = bool(removed_archives or changed_archives or archive_inventory_changed)
+        if changed_paths is None and not force and not renpy_inputs_changed:
             if (
                 not report_missing
                 and _inputs_unchanged(detected, out / "manifest.json", watch_root)
@@ -3448,7 +3530,10 @@ def _rebuild_code_inner(
         # None — the full path. "No rows" means the baseline is unknown, and the
         # only safe reading of unknown is "do the work"; `detect_incremental`
         # makes the same call for `graphify extract` (#1925).
-        if incremental and changed_paths is None and not force and (out / "graph.json").is_file():
+        if (
+            incremental and changed_paths is None and not force
+            and not renpy_inputs_changed and (out / "graph.json").is_file()
+        ):
             manifest = load_manifest(str(out / "manifest.json"), root=watch_root)
             if manifest:
                 resolution_inputs = detected.get("resolution_inputs") or []
@@ -3608,6 +3693,9 @@ def _rebuild_code_inner(
             for root in (project_root, watch_root):
                 deleted_paths.add(_nsf(str(path), str(root)) or str(path))
 
+        for archive in removed_archives:
+            _add_deleted_source(archive)
+
         if changed_paths is not None:
             code_set = {Path(os.path.abspath(p)) for p in code_files}
             # #1915: semantic-backed docs are never AST-quick-scanned; their
@@ -3668,9 +3756,9 @@ def _rebuild_code_inner(
                     _add_deleted_source(deleted_in_root)
             from graphify.extractors.terraform import refresh_terraform_paths
             wanted = refresh_terraform_paths(wanted, code_files, changed_paths)
-            # Ignore changes can introduce sources absent from the prior graph.
-            # Cached extraction still avoids reparsing unchanged ASTs.
-            if ignore_rules_changed:
+            # Ignore and archive changes can affect unchanged scripts. Cached
+            # extraction still avoids reparsing unchanged ASTs.
+            if ignore_rules_changed or archive_event:
                 wanted = [p for p in code_files if p not in semantic_doc_files]
             # With an existing graph, an empty batch can still have stale sources
             # (for example a destination-only rename to an unsupported suffix).
@@ -3800,7 +3888,7 @@ def _rebuild_code_inner(
                         "_ts_fields", "_ts_static_fields", "_ts_property_shape",
                         "_ts_required_direct_methods",
                         "_py_fixture", "_py_return_type", "_go_fields", "_go_field_names",
-                        "_go_package_path",
+                        "_go_package_path", "_renpy_screen", "_renpy_images",
                     ):
                         if node.get(marker) or (marker.startswith("_cpp_") and isinstance(node.get(marker), (dict, list))):
                             ctx_node[marker] = node[marker]
@@ -4014,6 +4102,8 @@ def _rebuild_code_inner(
                 full_rebuild=changed_paths is None,
                 deleted_paths=deleted_paths,
                 deleted_source_identities=deleted_source_identities,
+                changed_archives=changed_archives,
+                refreshed_renpy_assets=refreshed_renpy_assets,
                 is_ignored_always=_ignored_always,
                 is_ignored_full=_ignored_full,
             )
@@ -4051,6 +4141,7 @@ def _rebuild_code_inner(
         else:
             rebuilt_sources = {(_nsf(str(p), _rebuilt_root) or str(p)) for p in extract_targets}
         rebuilt_sources |= set(deleted_paths)
+        rebuilt_sources.update(_nsf(str(path), _rebuilt_root) or str(path) for path in changed_archives)
         failed_sources = {
             _nsf(source, _rebuilt_root) or source
             for source in _failed_ast_sources
@@ -4131,6 +4222,7 @@ def _rebuild_code_inner(
                     force, existing_graph_data, candidate_graph_data,
                     had_explicit_deletions=bool(deleted_paths),
                     rebuilt_sources=rebuilt_sources,
+                    rebuilt_node_ids=refreshed_renpy_assets,
                     failed_sources=failed_sources,
                     deleted_sources=deleted_paths,
                 ):
@@ -4411,6 +4503,7 @@ def _rebuild_code_inner(
                 tmp=graph_tmp,
                 had_explicit_deletions=bool(deleted_paths),
                 rebuilt_sources=rebuilt_sources,
+                rebuilt_node_ids=refreshed_renpy_assets,
                 failed_sources=failed_sources,
                 deleted_sources=deleted_paths,
             ):
@@ -4547,19 +4640,22 @@ def _notify_only(watch_path: Path) -> None:
 
 
 def _has_non_code(changed_paths: list[Path]) -> bool:
-    return any(effective_suffix(p).lower() not in _CODE_EXTENSIONS for p in changed_paths)
+    return any(
+        not _is_renpy_archive(p) and effective_suffix(p).lower() not in _CODE_EXTENSIONS
+        for p in changed_paths
+    )
 
 
 def _batch_triggers_rebuild(batch: list[Path]) -> bool:
     """True when a debounced watch batch needs an immediate rebuild.
 
-    Code changes always rebuild (AST extraction needs no LLM). Deletions of
+    Code and RPA index changes rebuild without an LLM. Deletions of
     ANY watched file also rebuild: eviction needs no LLM either — the full
     corpus reconcile drops nodes whose source is gone from disk. Without
     this, a doc-only deletion batch would sit behind the needs_update flag
     until the next code event or a manual `graphify update` (#2580).
     """
-    has_code = any(effective_suffix(p).lower() in _CODE_EXTENSIONS for p in batch)
+    has_code = any(_is_renpy_archive(p) or effective_suffix(p).lower() in _CODE_EXTENSIONS for p in batch)
     has_deletion = any(not p.exists() for p in batch)
     return has_code or has_deletion
 
@@ -4619,7 +4715,7 @@ def _is_read_only_event(event) -> bool:
 
 
 def _batch_needs_llm_flag(batch: list[Path]) -> bool:
-    """True when the batch contains a non-code file that still exists on disk.
+    """True when a surviving input needs semantic extraction.
 
     Only surviving non-code files need the needs_update flag (LLM-backed
     re-extraction); deleted ones are already handled by the rebuild's
@@ -4779,22 +4875,23 @@ def watch(watch_path: Path, debounce: float = 3.0) -> None:
             # (node_modules/, .venv/, build/, …) fires first. _is_ignored
             # tolerates absolute paths outside watch_root via its internal
             # relative_to guard, so a stray symlinked event won't raise.
-            if ignore_patterns and _is_ignored(path, watch_root_for_ignore, ignore_patterns):
-                return
             set_language_overrides(override_snapshot)
-            if effective_suffix(path).lower() not in _WATCHED_EXTENSIONS:
-                return
-            try:
-                filter_parts = path.relative_to(watch_root_for_ignore).parts
-            except ValueError:
-                filter_parts = path.parts
-            if any(part.startswith(".") for part in filter_parts):
-                return
-            if _GRAPHIFY_OUT in filter_parts:
-                return
-            last_trigger = time.monotonic()
-            pending = True
-            changed.add(path)
+            # Atomic archive replacement may arrive as a move from a .tmp file.
+            paths = (path, dest_path) if dest_path and _is_renpy_archive(dest_path) else (path,)
+            for candidate in paths:
+                if ignore_patterns and _is_ignored(candidate, watch_root_for_ignore, ignore_patterns):
+                    continue
+                if not _is_renpy_archive(candidate) and effective_suffix(candidate).lower() not in _WATCHED_EXTENSIONS:
+                    continue
+                try:
+                    filter_parts = candidate.relative_to(watch_root_for_ignore).parts
+                except ValueError:
+                    continue
+                if any(part.startswith(".") for part in filter_parts) or _GRAPHIFY_OUT in filter_parts:
+                    continue
+                last_trigger = time.monotonic()
+                pending = True
+                changed.add(candidate)
 
     handler = Handler()
     observer = (
@@ -4913,7 +5010,10 @@ def watch(watch_path: Path, debounce: float = 3.0) -> None:
                 if config_event or directory_event or _batch_triggers_rebuild(batch):
                     try:
                         with _rebuild_timeout():
-                            _rebuild_code(watch_path)
+                            if any(_is_renpy_archive(path) for path in batch):
+                                _rebuild_code(watch_path, changed_paths=batch)
+                            else:
+                                _rebuild_code(watch_path)
                     except TimeoutError as exc:
                         print(f"[graphify watch] {exc}")
                 if config_event or _batch_needs_llm_flag(batch):

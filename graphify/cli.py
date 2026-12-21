@@ -5355,6 +5355,44 @@ def dispatch_command(cmd: str) -> None:
                 [Path(p) for p in [*deleted_files, *excluded_files, *graph_stale_sources]],
             )
 
+        renpy_build_state = None
+        replaced_renpy_assets: set[str] = set()
+        renpy_scripts = [
+            Path(path) for path in files_by_type.get("code", [])
+            if Path(path).suffix.lower() == ".rpy"
+        ]
+        if renpy_scripts:
+            from graphify.renpy_rpa import RpaError, read_rpa3_index, rpa_index_signature
+            from graphify.watch import _build_state_matches
+
+            # Archive indexes are resolver inputs, separate from the AST
+            # manifest. Hash only the names used to resolve references.
+            signatures = {}
+            for path in detection.get("unclassified", []):
+                archive = Path(path)
+                if archive.suffix.lower() != ".rpa":
+                    continue
+                try:
+                    signatures[os.path.abspath(archive)] = rpa_index_signature(read_rpa3_index(archive))
+                except RpaError:
+                    signatures[os.path.abspath(archive)] = None
+            renpy_build_state = {
+                "renpy_archives": sorted(signatures),
+                "renpy_archive_signatures": signatures,
+            }
+            if saved_graph is not None and not _build_state_matches(
+                graphify_out, renpy_build_state, require_full_clean=False,
+            ):
+                from graphify.build import _is_ast_tier
+
+                print("[graphify extract] Ren'Py archive inputs changed; re-extracting Ren'Py scripts.")
+                code_files = list(dict.fromkeys([*code_files, *renpy_scripts]))
+                replaced_renpy_assets = {
+                    node["source_file"]
+                    for node in saved_graph.get("nodes", [])
+                    if node.get("asset_kind") and node.get("source_file") and _is_ast_tier(node)
+                }
+
         # AST extraction on code files. Empty code list (docs-only corpus) is
         # the issue #698 case — skip cleanly instead of crashing inside extract().
         # Deletions and exclusions can still schedule surviving code for
@@ -5489,7 +5527,7 @@ def dispatch_command(cmd: str) -> None:
                             "_ts_fields", "_ts_static_fields", "_ts_property_shape",
                             "_ts_required_direct_methods",
                             "_py_fixture", "_py_return_type", "_go_fields", "_go_field_names",
-                            "_go_package_path",
+                            "_go_package_path", "_renpy_screen", "_renpy_images",
                         ):
                             if _node.get(_marker) or (_marker.startswith("_cpp_") and isinstance(_node.get(_marker), (dict, list))):
                                 _ctx_node[_marker] = _node[_marker]
@@ -5920,7 +5958,10 @@ def dispatch_command(cmd: str) -> None:
             "hyperedges": list(sem_result.get("hyperedges", [])),
             "input_tokens": ast_result.get("input_tokens", 0) + sem_result.get("input_tokens", 0),
             "output_tokens": ast_result.get("output_tokens", 0) + sem_result.get("output_tokens", 0),
-            "extracted_sources": list(ast_result.get("extracted_sources", [])),
+            "extracted_sources": list(ast_result.get("extracted_sources", [])) + (
+                sorted(replaced_renpy_assets)
+                if not _ast_pass_incomplete and not ast_result.get("failed_sources") else []
+            ),
             "failed_sources": list(ast_result.get("failed_sources", [])),
         }
 
@@ -6040,6 +6081,12 @@ def dispatch_command(cmd: str) -> None:
                 scan_corpus=_scan_corpus, clear_semantic=_cleared_semantic,
                 clear_ast=_cleared_ast or None, ast_empty=_ast_empty_sources or None,
             )
+            if renpy_build_state is not None and not _ast_pass_incomplete and not _failed_ast_sources:
+                from graphify.watch import _write_build_state
+
+                # This snapshot describes the graph just published, but it
+                # does not certify a full rebuild by the watch pipeline.
+                _write_build_state(graphify_out, renpy_build_state, full_clean=False)
 
         def _invalidate_file_manifest_for_db_graph() -> None:
             if has_path:

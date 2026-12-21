@@ -60,6 +60,8 @@ from graphify.extractors.base import _file_stem, _make_id, _read_source_text
 
 PLACEHOLDER_PREFIX = "renpy_label"
 RENPY_REF_CONTEXTS = ("renpy_jump", "renpy_call")
+# Screens and assets: resolved by extract._resolve_renpy_assets, never by the label pass.
+RENPY_ASSET_CONTEXTS = ("renpy_call_screen", "renpy_scene", "renpy_play")
 
 _NAME = r"[^\W\d]\w*"  # global name: no dot, so local labels never match
 _LABEL_RE = re.compile(rf"^label\s+({_NAME})\s*(?:\([^)]*\))?\s*(?:hide\s*)?:$")
@@ -76,6 +78,15 @@ _PYTHON_BLOCK_RE = re.compile(r"^(?:init(?:\s+-?\d+)?\s+)?python\b[^:]*:$")
 _FOREIGN_BLOCK_RE = re.compile(
     rf"^(?:testcase|testsuite)\s+{_NAME}\s*:$|^screen\s+{_NAME}\b.*:$"
 )
+_SCREEN_RE = re.compile(rf"^screen\s+({_NAME})\b.*:$")
+_CALL_SCREEN_RE = re.compile(
+    rf"^call\s+screen\s+({_NAME})\s*(?:\(.*\))?(?:\s+nopredict)?(?:\s+with\s+\S.*)?$"
+)
+_STR = r"""("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')"""
+_IMAGE_RE = re.compile(rf"^image\s+(\S(?:.*?\S)?)\s*=\s*{_STR}$")
+_SCENE_RE = re.compile(r"^scene\s+(.+?)\s*:?$")
+_SCENE_STOP = frozenset({"at", "with", "as", "behind", "onlayer", "zorder", "expression"})
+_PLAY_RE = re.compile(rf"^(?:play|queue)\s+{_NAME}\s+{_STR}(?:\s+.*)?$")
 _NOT_LABELS = frozenset({"expression", "screen"})  # dynamic / non-label forms
 
 
@@ -83,11 +94,29 @@ def placeholder_id(name: str) -> str:
     return _make_id(PLACEHOLDER_PREFIX, name)
 
 
-def _strip_comment(line: str, in_triple: str | None) -> tuple[str, str | None]:
+def _literal(token: str) -> str | None:
+    """Value of a plain quoted literal (no escapes, no interpolation), else None."""
+    body = token[1:-1]
+    return None if "\\" in body or "[" in body or "{" in body else body
+
+
+def _scene_name(rest: str) -> str | None:
+    words = []
+    for word in rest.split():
+        if word in _SCENE_STOP:
+            break
+        words.append(word)
+    if not words or "expression" in rest.split() or any(not re.fullmatch(r"[\w.-]+", w) for w in words):
+        return None
+    return " ".join(words)
+
+
+def _strip_comment(line: str, in_triple: str | None, keep: bool = False) -> tuple[str, str | None]:
     """Return (code-with-strings-kept-comment-removed, open triple quote or None).
 
     A line fully inside a triple-quoted string yields ``""`` so it can never
-    look like a statement.
+    look like a statement. ``keep`` also keeps the text of the strings (the
+    default empties them so their content can never look like code).
     """
     out = []
     i, n = 0, len(line)
@@ -97,14 +126,20 @@ def _strip_comment(line: str, in_triple: str | None) -> tuple[str, str | None]:
         ch = line[i]
         if quote:
             if ch == "\\":
+                if keep:
+                    out.append(line[i:i + 2])
                 i += 2
                 continue
             if len(quote) == 3 and line.startswith(quote, i):
                 quote = None
+                if keep:
+                    out.append(line[i:i + 3])
                 i += 3
                 continue
             if len(quote) == 1 and ch == quote:
                 quote = None
+            if keep:
+                out.append(ch)
             i += 1
             continue
         if ch == "#":
@@ -148,9 +183,11 @@ def extract_renpy(path: Path) -> dict:
     # Inside the block, statements belong to the menu node (its choices' jumps
     # leave from it); at or below its indent, back to the enclosing context.
     menu_stack: list[tuple[int, str]] = []
+    images: list[dict] = []  # static `image name = "path"` declarations of this file
 
     for lineno, raw in enumerate(src.split("\n"), 1):
         code, in_triple_next = _strip_comment(raw, in_triple)
+        full = _strip_comment(raw, in_triple, True)[0].strip()  # same line, string text kept
         was_in_string = in_triple is not None
         in_triple = in_triple_next
         if was_in_string and not code.strip():
@@ -166,6 +203,17 @@ def extract_renpy(path: Path) -> dict:
             skip_indent = None  # back at (or above) the opener's level: script again
         if _PYTHON_BLOCK_RE.match(text) or _FOREIGN_BLOCK_RE.match(text):
             skip_indent = indent
+            sm = _SCREEN_RE.match(text)
+            if sm:
+                nid = _make_id(stem, "screen", sm.group(1), f"L{lineno}")
+                if nid not in seen_ids:
+                    seen_ids.add(nid)
+                    nodes.append({"id": nid, "label": sm.group(1), "file_type": "code",
+                                  "source_file": str_path, "source_location": f"L{lineno}",
+                                  "_renpy_screen": True})
+                    edges.append({"source": file_nid, "target": nid, "relation": "contains",
+                                  "confidence": "EXTRACTED", "source_file": str_path,
+                                  "source_location": f"L{lineno}", "weight": 1.0})
             continue
 
         while menu_stack and indent <= menu_stack[-1][0]:
@@ -194,19 +242,44 @@ def extract_renpy(path: Path) -> dict:
             current = nid
             continue
 
-        for regex, relation, context in ((_JUMP_RE, "calls", "renpy_jump"),
-                                         (_CALL_RE, "calls", "renpy_call")):
-            m = regex.match(text)
-            if not m or m.group(1) in _NOT_LABELS:
-                continue
-            key = (current, m.group(1), context)
-            if key in seen_edges:
-                break
-            seen_edges.add(key)
-            edges.append({"source": current, "target": placeholder_id(m.group(1)),
-                          "relation": relation, "confidence": "EXTRACTED",
-                          "source_file": str_path, "source_location": f"L{lineno}",
-                          "context": context, "renpy_target": m.group(1), "weight": 1.0})
-            break
+        im = _IMAGE_RE.match(full)
+        if im:
+            value = _literal(im.group(2))
+            if value:
+                images.append({"name": " ".join(im.group(1).split()), "path": value, "line": f"L{lineno}"})
+            continue
 
+        target = None
+        for regex, relation, context in ((_JUMP_RE, "calls", "renpy_jump"),
+                                         (_CALL_SCREEN_RE, "references_screen", "renpy_call_screen"),
+                                         (_CALL_RE, "calls", "renpy_call"),
+                                         (_SCENE_RE, "references_asset", "renpy_scene"),
+                                         (_PLAY_RE, "references_asset", "renpy_play")):
+            m = regex.match(full if context == "renpy_play" else text)
+            if not m:
+                continue
+            if context == "renpy_scene":
+                name = _scene_name(m.group(1))
+            elif context == "renpy_play":
+                name = _literal(m.group(1))
+            else:
+                name = m.group(1)
+            if name and name not in _NOT_LABELS:
+                target = (name, relation, context)
+            break
+        if target is None:
+            continue
+        name, relation, context = target
+        key = (current, name, context)
+        if key in seen_edges:
+            continue
+        seen_edges.add(key)
+        placeholder = placeholder_id(name) if context in RENPY_REF_CONTEXTS else _make_id("renpy_ref", context, name)
+        edges.append({"source": current, "target": placeholder,
+                      "relation": relation, "confidence": "EXTRACTED",
+                      "source_file": str_path, "source_location": f"L{lineno}",
+                      "context": context, "renpy_target": name, "weight": 1.0})
+
+    if images:
+        nodes[0]["_renpy_images"] = images
     return {"nodes": nodes, "edges": edges}

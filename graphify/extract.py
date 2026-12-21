@@ -11018,6 +11018,150 @@ def _resolve_renpy_label_targets(
     all_edges[:] = keep
 
 
+_RENPY_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".avif", ".gif", ".bmp", ".svg"})
+_RENPY_AUDIO_SUFFIXES = frozenset({".ogg", ".opus", ".mp3", ".wav", ".flac", ".mp2"})
+
+
+def _resolve_renpy_assets(
+    all_nodes: list[dict],
+    all_edges: list[dict],
+    context_nodes: list[dict] | None,
+    root: Path,
+) -> None:
+    """Link static ``call screen``, ``scene`` and ``play``/``queue`` to their targets.
+
+    * ``call screen x`` -> the one ``screen x`` declaration of the corpus.
+    * ``scene name`` -> the one ``image name = "path"`` declaration, then the
+      file that path names (loose or inside an RPA-3.0 archive).
+    * ``play music "path"`` -> that file directly.
+
+    A file is looked up under the game directory (nearest ancestor named
+    ``game``, else the folder of the script), as a loose file and in the
+    ``*.rpa`` archives at the top of that folder. The archive index is read
+    statically (graphify.renpy_rpa); nothing is extracted or executed. Zero or
+    several matches (a screen declared twice, a path present in two places)
+    leave NO edge. The edge keeps the instruction's file and line; a screen is
+    its own node with its declaration's file and line; an image link keeps the
+    declaration in ``definition_file``/``definition_location``. Idempotent: the
+    edges carry ``renpy_target`` and are rebuilt from it on a second run.
+    """
+    from graphify.extractors.renpy import RENPY_ASSET_CONTEXTS
+    from graphify.renpy_rpa import RpaError, normalize_asset_path, read_rpa3_index, rpa_index_signature
+
+    pending = [e for e in all_edges if e.get("context") in RENPY_ASSET_CONTEXTS and e.get("renpy_target")]
+    if not pending:
+        return
+    pending_ids = {id(e) for e in pending}
+    root = Path(root)
+
+    def absolute(sf: str) -> Path:
+        p = Path(sf)
+        return p if p.is_absolute() else root / p
+
+    screens: dict[str, dict[str, dict]] = {}
+    declared: dict[str, list[tuple[dict, dict]]] = {}
+    seen_ids: set[str] = set()
+    for n in (*all_nodes, *(context_nodes or ())):
+        nid = n.get("id")
+        if nid in seen_ids:
+            continue
+        seen_ids.add(nid)
+        if n.get("_renpy_screen"):
+            screens.setdefault(str(n.get("label")), {})[nid] = n
+        for decl in n.get("_renpy_images") or ():
+            declared.setdefault(decl["name"], []).append((n, decl))
+    node_by_id = {n.get("id"): n for n in all_nodes}
+
+    archives: dict[Path, set[str] | None] = {}
+    archive_signatures: dict[Path, str] = {}
+
+    def inner_paths(archive: Path) -> set[str]:
+        if archive not in archives:
+            try:
+                archives[archive] = read_rpa3_index(archive)
+            except RpaError:
+                archives[archive] = None
+        return archives[archive] or set()
+
+    def game_dir(script: Path) -> Path:
+        here = script.parent
+        for p in (here, *here.parents):
+            if p.name == "game":
+                return p
+            if p == root:
+                break
+        return here
+
+    def find(base: Path, written: str) -> dict | None:
+        """The single node for ``written`` under ``base``, or None (absent, ambiguous, invalid)."""
+        rel = normalize_asset_path(written)
+        if rel is None:
+            return None
+        found: list[dict] = []
+        loose = base / rel
+        try:
+            if loose.is_file() and loose.resolve().is_relative_to(base.resolve()):
+                shown = loose.resolve().relative_to(root.resolve()).as_posix()
+                found.append({"id": _make_id(shown), "label": rel, "source_file": str(loose),
+                              "file_type": "image" if Path(rel).suffix.lower() in _RENPY_IMAGE_SUFFIXES else "document"})
+        except (OSError, ValueError):
+            return None
+        try:
+            archive_files = sorted(p for p in base.glob("*.rpa") if p.is_file())
+        except OSError:
+            archive_files = []
+        for archive in archive_files:
+            if rel in inner_paths(archive):
+                archive_rel = archive.relative_to(base).as_posix()
+                if archive not in archive_signatures:
+                    archive_signatures[archive] = rpa_index_signature(inner_paths(archive))
+                found.append({"id": _make_id("rpa", archive_rel, rel), "label": rel, "source_file": str(archive),
+                              "file_type": "document", "rpa_archive": archive_rel, "rpa_path": rel,
+                              "_rpa_index_signature": archive_signatures[archive]})
+        if len(found) != 1:
+            return None
+        suffix = Path(rel).suffix.lower()
+        found[0]["asset_kind"] = ("image" if suffix in _RENPY_IMAGE_SUFFIXES
+                                  else "audio" if suffix in _RENPY_AUDIO_SUFFIXES else "file")
+        return found[0]
+
+    new_edges: list[dict] = []
+    for e in pending:
+        src = node_by_id.get(e.get("source"))
+        if src is None:
+            continue
+        name, context = e["renpy_target"], e["context"]
+        extra: dict = {}
+        if context == "renpy_call_screen":
+            found = screens.get(name, {})
+            if len(found) != 1:
+                continue
+            target_id = next(iter(found))
+            if target_id == e["source"]:
+                continue
+        else:
+            written, base_owner = name, absolute(str(e.get("source_file") or src.get("source_file")))
+            if context == "renpy_scene":
+                options = declared.get(name, [])
+                if len(options) != 1:
+                    continue
+                owner, decl = options[0]
+                written, base_owner = decl["path"], absolute(str(owner.get("source_file")))
+                extra = {"definition_file": owner.get("source_file"), "definition_location": decl["line"]}
+            asset = find(game_dir(base_owner), written)
+            if asset is None:
+                continue
+            target_id = asset["id"]
+            if target_id not in node_by_id:
+                node_by_id[target_id] = asset
+                all_nodes.append(asset)
+        new_edges.append({"source": e["source"], "target": target_id, "relation": e["relation"],
+                          "confidence": "EXTRACTED", "source_file": e.get("source_file"),
+                          "source_location": e.get("source_location"), "context": context,
+                          "renpy_target": name, "weight": 1.0, **extra})
+    all_edges[:] = [e for e in all_edges if id(e) not in pending_ids] + new_edges
+
+
 def _resolve_elixir_qualified_calls(
     per_file: list[dict],
     all_nodes: list[dict],
@@ -14743,6 +14887,7 @@ def extract(
     # Run before the Kotlin-only resolver and before call evidence is built.
     _resolve_jvm_references(per_file, paths, all_nodes, all_edges)
     _resolve_renpy_label_targets(_with_resolution_context(all_nodes, resolution_context_nodes), all_edges)
+    _resolve_renpy_assets(all_nodes, all_edges, resolution_context_nodes, root)
 
     # Kotlin import targets (#2526): rewrite each `imports` edge from the bare
     # last-segment id to the node its written FQN names, via the per-file
