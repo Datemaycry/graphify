@@ -62,7 +62,9 @@ PLACEHOLDER_PREFIX = "renpy_label"
 RENPY_REF_CONTEXTS = ("renpy_jump", "renpy_call")
 # Screens and assets: resolved by extract._resolve_renpy_assets, never by the label pass.
 RENPY_SCREEN_CONTEXTS = ("renpy_call_screen", "renpy_show_screen", "renpy_use_screen")
-RENPY_IMAGE_CONTEXTS = ("renpy_scene", "renpy_show")
+# `add`/imagebutton in screens and `image x = "other name"` accept an image name or a file path.
+RENPY_DISPLAYABLE_CONTEXTS = ("renpy_add", "renpy_imagebutton", "renpy_image")
+RENPY_IMAGE_CONTEXTS = ("renpy_scene", "renpy_show", *RENPY_DISPLAYABLE_CONTEXTS)
 RENPY_ASSET_CONTEXTS = (*RENPY_SCREEN_CONTEXTS, *RENPY_IMAGE_CONTEXTS, "renpy_play")
 
 _NAME = r"[^\W\d]\w*"
@@ -91,6 +93,17 @@ _SHOW_SCREEN_RE = re.compile(
 _USE_SCREEN_RE = re.compile(rf"^use\s+({_NAME})\s*(?:\(.*\))?(?:\s+id\s+\S.*)?\s*:?$")
 _STR = r"""("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')"""
 _IMAGE_RE = re.compile(rf"^image\s+(\S(?:.*?\S)?)\s*=\s*{_STR}$")
+# Any other `image` statement still owns its name: the file of the same name must not be linked instead.
+_IMAGE_DECL_RE = re.compile(r"^image\s+([\w.-]+(?:\s+[\w.-]+)*)\s*(?:=.*|:)$")
+_LAYERED_RE = re.compile(r"^layeredimage\s+([\w.-]+(?:\s+[\w.-]+)*)\s*:$")
+_ADD_RE = re.compile(rf"^add\s+{_STR}")
+# Lines that carry button or background images; the properties may share one line.
+_BUTTON_LINE_RE = re.compile(
+    r"^(?:imagebutton|imagemap|hotspot|auto|ground|idle|hover|selected_idle|selected_hover|"
+    r"selected_insensitive|insensitive|background|foreground)\b")
+_BUTTON_IMAGE_RE = re.compile(
+    rf"(?<![\w\"'])(?:auto|ground|idle|hover|selected_idle|selected_hover|selected_insensitive|"
+    rf"insensitive|background|foreground)\s+{_STR}")
 _SCENE_RE = re.compile(r"^scene\s+(.+?)\s*:?$")
 _SHOW_IMAGE_RE = re.compile(r"^show\s+(?!screen\b)(.+?)\s*:?$")
 _SCENE_STOP = frozenset({"at", "with", "as", "behind", "onlayer", "zorder", "expression"})
@@ -214,6 +227,27 @@ def extract_renpy(path: Path) -> dict:
                       "source_file": str_path, "source_location": f"L{line}",
                       "context": context, "renpy_target": name, "weight": 1.0})
 
+    def emit_displayable(source: str, token: str, context: str, line: int) -> None:
+        value = _literal(token)
+        if value is None or "%" in value:
+            mark_dynamic(source, context, line)
+        elif value and not value.startswith("#"):  # "#rrggbb" is a solid colour
+            emit(source, value, "references_asset", context, line)
+
+    def declare_image(name: str, line: int, *, layered: bool = False) -> str:
+        """Node for a declaration that is not a plain file path: references stop at it."""
+        nid = _make_id(stem, "image", name, f"L{line}")
+        if nid not in seen_ids:
+            seen_ids.add(nid)
+            nodes.append({"id": nid, "label": name, "file_type": "code", "source_file": str_path,
+                          "source_location": f"L{line}", "_renpy_image": f"L{line}"})
+            edges.append({"source": file_nid, "target": nid, "relation": "contains",
+                          "confidence": "EXTRACTED", "source_file": str_path,
+                          "source_location": f"L{line}", "weight": 1.0})
+        images.append({"name": name, "path": None, "line": f"L{line}",
+                       **({"layered": True} if layered else {})})
+        return nid
+
     for lineno, raw in enumerate(src.split("\n"), 1):
         code, in_triple_next = _strip_comment(raw, in_triple)
         full = _strip_comment(raw, in_triple, True)[0].strip()  # same line, string text kept
@@ -240,6 +274,12 @@ def extract_renpy(path: Path) -> dict:
                                 emit(screen_owner, use.group(1), "references_screen", "renpy_use_screen", lineno)
                             elif re.match(r"^use\s+expression\b", text):
                                 mark_dynamic(screen_owner, "renpy_use_screen", lineno)
+                            added = _ADD_RE.match(full)
+                            if added:
+                                emit_displayable(screen_owner, added.group(1), "renpy_add", lineno)
+                            elif _BUTTON_LINE_RE.match(text):
+                                for button in _BUTTON_IMAGE_RE.finditer(full):
+                                    emit_displayable(screen_owner, button.group(1), "renpy_imagebutton", lineno)
                 continue  # inside a foreign-language block, never a Ren'Py statement
             skip_indent = None  # back at (or above) the opener's level: script again
             screen_owner = None
@@ -293,11 +333,21 @@ def extract_renpy(path: Path) -> dict:
             current = nid
             continue
 
-        im = _IMAGE_RE.match(full)
-        if im:
-            value = _literal(im.group(2))
-            if value:
-                images.append({"name": " ".join(im.group(1).split()), "path": value, "line": f"L{lineno}"})
+        declaration = _IMAGE_DECL_RE.match(text)
+        if declaration:
+            name = " ".join(declaration.group(1).split())
+            im = _IMAGE_RE.match(full)
+            value = _literal(im.group(2)) if im else None
+            if value and Path(value).suffix:  # a plain file path: references link to the file
+                images.append({"name": name, "path": value, "line": f"L{lineno}"})
+            else:
+                node = declare_image(name, lineno)
+                if value and not value.startswith("#"):  # `image alias = "other image"`
+                    emit(node, value, "references_asset", "renpy_image", lineno)
+            continue
+        layered = _LAYERED_RE.match(text)
+        if layered:
+            declare_image(" ".join(layered.group(1).split()), lineno, layered=True)
             continue
 
         dynamic_screen = re.match(r"^(call|show)\s+screen\s+expression\b", text)

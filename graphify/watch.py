@@ -1211,6 +1211,12 @@ def _is_renpy_archive(path: Path) -> bool:
     return path.suffix.lower() == ".rpa"
 
 
+def _is_auto_image(path) -> bool:
+    from graphify.renpy_rpa import is_auto_image
+
+    return is_auto_image(path)
+
+
 def _report_root_label(watch_path: Path) -> str:
     if watch_path.is_absolute():
         return watch_path.name or str(watch_path)
@@ -3446,7 +3452,9 @@ def _rebuild_code_inner(
         changed_archives: set[Path] = set()
         archive_inventory_changed = False
         refreshed_renpy_assets: set[str] = set()
-        archive_event = any(_is_renpy_archive(path) for path in (changed_paths or ()))
+        archive_event = any(
+            _is_renpy_archive(path) or _is_auto_image(path) for path in (changed_paths or ())
+        ) and any(p.suffix.lower() == ".rpy" for p in code_files)
         if (changed_paths is None or archive_event) and any(p.suffix.lower() == ".rpy" for p in code_files):
             from graphify.build import _read_existing_graph_json
             from graphify.renpy_rpa import RpaError, read_rpa3_index, rpa_index_signature
@@ -3459,9 +3467,17 @@ def _rebuild_code_inner(
                 if Path(path).suffix.lower() == ".rpa"
             )
             _build_state_now["renpy_archives"] = archive_inventory
+            # Loose files under images/ define images: their names are inputs too.
+            image_inventory = sorted(
+                os.path.abspath(path)
+                for paths in [*detected.get("files", {}).values(), _unclassified]
+                for path in paths if _is_auto_image(path)
+            )
+            _build_state_now["renpy_images"] = image_inventory
             archive_inventory_changed = bool(prior_graph) and (
                 archive_event or not _build_state_matches(
-                    out, {"renpy_archives": archive_inventory}, require_full_clean=False,
+                    out, {"renpy_archives": archive_inventory, "renpy_images": image_inventory},
+                    require_full_clean=False,
                 )
             )
             archive_sources = {
@@ -3890,7 +3906,7 @@ def _rebuild_code_inner(
                         "_ts_fields", "_ts_static_fields", "_ts_property_shape",
                         "_ts_required_direct_methods",
                         "_py_fixture", "_py_return_type", "_go_fields", "_go_field_names",
-                        "_go_package_path", "_renpy_screen", "_renpy_images",
+                        "_go_package_path", "_renpy_screen", "_renpy_image", "_renpy_images",
                     ):
                         if node.get(marker) or (marker.startswith("_cpp_") and isinstance(node.get(marker), (dict, list))):
                             ctx_node[marker] = node[marker]
@@ -5009,10 +5025,11 @@ def watch(watch_path: Path, debounce: float = 3.0) -> None:
                     print(f"\n[graphify watch] {len(batch)} file(s) changed")
                 # Reapply the observer's snapshot on the dispatch thread.
                 set_language_overrides(override_snapshot)
-                if config_event or directory_event or _batch_triggers_rebuild(batch):
+                renpy_images = any(_is_auto_image(p) for p in batch) and any(watch_path.rglob("*.rpy"))
+                if config_event or directory_event or renpy_images or _batch_triggers_rebuild(batch):
                     try:
                         with _rebuild_timeout():
-                            if any(_is_renpy_archive(path) for path in batch):
+                            if any(_is_renpy_archive(path) or _is_auto_image(path) for path in batch):
                                 _rebuild_code(watch_path, changed_paths=batch)
                             else:
                                 _rebuild_code(watch_path)

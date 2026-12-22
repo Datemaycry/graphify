@@ -11032,7 +11032,12 @@ def _resolve_renpy_assets(
 
     * ``call screen x`` -> the one ``screen x`` declaration of the corpus.
     * ``scene name`` -> the one ``image name = "path"`` declaration, then the
-      file that path names (loose or inside an RPA-3.0 archive).
+      file that path names (loose or inside an RPA-3.0 archive). Without any
+      ``image`` statement for that name, the file Ren'Py picks up by itself:
+      ``images/**/<name>.<ext>``, lowercased stem. A statement that is not a
+      plain path, or a ``layeredimage``, is the target itself (its own node).
+    * ``add``/imagebutton strings are a file path (also searched under
+      ``images/``) when they have a suffix or a ``/``, else an image name.
     * ``play music "path"`` -> that file directly.
 
     A file is looked up under the game directory (nearest ancestor named
@@ -11045,8 +11050,12 @@ def _resolve_renpy_assets(
     declaration in ``definition_file``/``definition_location``. Idempotent: the
     edges carry ``renpy_target`` and are rebuilt from it on a second run.
     """
-    from graphify.extractors.renpy import RENPY_ASSET_CONTEXTS, RENPY_IMAGE_CONTEXTS, RENPY_SCREEN_CONTEXTS
-    from graphify.renpy_rpa import RpaError, normalize_asset_path, read_rpa3_index, rpa_index_signature
+    from graphify.extractors.renpy import (
+        RENPY_ASSET_CONTEXTS, RENPY_DISPLAYABLE_CONTEXTS, RENPY_IMAGE_CONTEXTS, RENPY_SCREEN_CONTEXTS,
+    )
+    from graphify.renpy_rpa import (
+        RpaError, auto_image_name, normalize_asset_path, read_rpa3_index, rpa_index_signature,
+    )
 
     pending = [e for e in all_edges if e.get("context") in RENPY_ASSET_CONTEXTS and e.get("renpy_target")]
     if not pending:
@@ -11060,6 +11069,7 @@ def _resolve_renpy_assets(
 
     screens: dict[str, dict[str, dict]] = {}
     declared: dict[str, list[tuple[dict, dict]]] = {}
+    layered: dict[str, list[tuple[dict, dict]]] = {}
     seen_ids: set[str] = set()
     for n in (*all_nodes, *(context_nodes or ())):
         nid = n.get("id")
@@ -11069,8 +11079,13 @@ def _resolve_renpy_assets(
         if n.get("_renpy_screen"):
             screens.setdefault(str(n.get("label")), {})[nid] = n
         for decl in n.get("_renpy_images") or ():
-            declared.setdefault(decl["name"], []).append((n, decl))
+            (layered if decl.get("layered") else declared).setdefault(decl["name"], []).append((n, decl))
     node_by_id = {n.get("id"): n for n in all_nodes}
+    # Declaration nodes are found by file and line: ids are rewritten after extraction.
+    declaration_ids = {
+        (absolute(str(n["source_file"])), n["_renpy_image"], str(n.get("label"))): n["id"]
+        for n in (*(context_nodes or ()), *all_nodes) if n.get("_renpy_image") and n.get("source_file")
+    }
 
     archives: dict[Path, set[str] | None] = {}
     archive_signatures: dict[Path, str] = {}
@@ -11134,6 +11149,33 @@ def _resolve_renpy_assets(
                                    else "audio" if suffix in _RENPY_AUDIO_SUFFIXES else "file")
         return found, unreadable
 
+    @functools.cache
+    def auto_images(base: Path) -> dict[str, list[str]]:
+        """Image name -> the files under ``images/`` that define it; a plain file beats its oversampled variants."""
+        files = set()
+        folder = base / "images"
+        if folder.is_dir():
+            files.update(p.relative_to(base).as_posix() for p in folder.rglob("*") if p.is_file())
+        for archive in archives_in(base):
+            files.update(inner_paths(archive))
+        named: dict[str, dict[bool, list[str]]] = {}
+        for rel in sorted(files):
+            parsed = auto_image_name(rel)
+            if parsed:
+                named.setdefault(parsed[0], {}).setdefault(parsed[1], []).append(rel)
+        return {name: kinds.get(False) or kinds[True] for name, kinds in named.items()}
+
+    def find_auto(base: Path, name: str) -> tuple[list[dict], list[str]]:
+        candidates: list[dict] = []
+        for rel in auto_images(base).get(name, []):
+            candidates += find(base, rel)[0]
+        unreadable = []
+        for archive in archives_in(base):
+            inner_paths(archive)
+            if archives[archive] is None:
+                unreadable.append(os.path.relpath(archive, root).replace(os.sep, "/"))
+        return candidates, unreadable
+
     def candidate_location(node: dict) -> str:
         rel = os.path.relpath(absolute(node["source_file"]), root).replace(os.sep, "/")
         suffix = node.get("rpa_path") or node.get("source_location")
@@ -11167,18 +11209,37 @@ def _resolve_renpy_assets(
                 continue
         else:
             written, base_owner = name, absolute(str(e.get("source_file") or src.get("source_file")))
-            if context in RENPY_IMAGE_CONTEXTS:
+            automatic = False
+            is_file = context in RENPY_DISPLAYABLE_CONTEXTS and ("/" in name or bool(Path(name).suffix))
+            if context in RENPY_IMAGE_CONTEXTS and not is_file:
                 options = declared.get(name, [])
-                if len(options) != 1:
+                # Without a statement of its own, a layeredimage of the same tag owns the name.
+                owners = options or layered.get(name.split()[0], [])
+                if len(options) == 1 and options[0][1]["path"]:
+                    owner, decl = options[0]
+                    written, base_owner = decl["path"], absolute(str(owner.get("source_file")))
+                    extra = {"definition_file": owner.get("source_file"), "definition_location": decl["line"]}
+                elif len(owners) == 1:
+                    owner, decl = owners[0]
+                    node = declaration_ids.get(
+                        (absolute(str(owner["source_file"])), decl["line"], decl["name"]))
+                    if node is None:
+                        unresolved(src, e, [], unverified=True)
+                    elif node != e["source"]:
+                        new_edges.append({**e, "target": node})
+                    continue
+                elif owners:
                     unresolved(src, e, [
                         candidate_location({**owner, "source_location": decl["line"]})
-                        for owner, decl in options
+                        for owner, decl in owners
                     ])
                     continue
-                owner, decl = options[0]
-                written, base_owner = decl["path"], absolute(str(owner.get("source_file")))
-                extra = {"definition_file": owner.get("source_file"), "definition_location": decl["line"]}
-            assets, unreadable = find(game_dir(base_owner), written)
+                else:
+                    automatic = True
+                    extra = {"definition": "images_directory"}
+            assets, unreadable = (find_auto if automatic else find)(game_dir(base_owner), written)
+            if is_file and not assets and not unreadable:
+                assets, unreadable = find(game_dir(base_owner), f"images/{written}")
             if len(assets) != 1 or unreadable:
                 unresolved(src, e, [candidate_location(candidate) for candidate in assets] + unreadable,
                            unverified=bool(unreadable))

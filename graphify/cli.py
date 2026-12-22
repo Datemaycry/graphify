@@ -5362,7 +5362,7 @@ def dispatch_command(cmd: str) -> None:
             if Path(path).suffix.lower() == ".rpy"
         ]
         if renpy_scripts:
-            from graphify.renpy_rpa import RpaError, read_rpa3_index, rpa_index_signature
+            from graphify.renpy_rpa import RpaError, is_auto_image, read_rpa3_index, rpa_index_signature
             from graphify.watch import _build_state_matches
 
             # Archive indexes are resolver inputs, separate from the AST
@@ -5377,6 +5377,12 @@ def dispatch_command(cmd: str) -> None:
                 except RpaError:
                     signatures[os.path.abspath(archive)] = None
             renpy_build_state = {
+                # Adding or removing a file under images/ changes what the scripts resolve to.
+                "renpy_images": sorted(
+                    os.path.abspath(path)
+                    for paths in [*detection.get("files", {}).values(), detection.get("unclassified", [])]
+                    for path in paths if is_auto_image(path)
+                ),
                 "renpy_archives": sorted(signatures),
                 "renpy_archive_signatures": signatures,
             }
@@ -5385,7 +5391,7 @@ def dispatch_command(cmd: str) -> None:
             ):
                 from graphify.build import _is_ast_tier
 
-                print("[graphify extract] Ren'Py archive inputs changed; re-extracting Ren'Py scripts.")
+                print("[graphify extract] Ren'Py resource inputs changed; re-extracting Ren'Py scripts.")
                 code_files = list(dict.fromkeys([*code_files, *renpy_scripts]))
                 replaced_renpy_assets = {
                     node["source_file"]
@@ -5527,7 +5533,7 @@ def dispatch_command(cmd: str) -> None:
                             "_ts_fields", "_ts_static_fields", "_ts_property_shape",
                             "_ts_required_direct_methods",
                             "_py_fixture", "_py_return_type", "_go_fields", "_go_field_names",
-                            "_go_package_path", "_renpy_screen", "_renpy_images",
+                            "_go_package_path", "_renpy_screen", "_renpy_image", "_renpy_images",
                         ):
                             if _node.get(_marker) or (_marker.startswith("_cpp_") and isinstance(_node.get(_marker), (dict, list))):
                                 _ctx_node[_marker] = _node[_marker]

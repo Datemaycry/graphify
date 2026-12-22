@@ -16,6 +16,27 @@ import zlib
 from hashlib import sha256
 from pathlib import Path
 
+# The files Ren'Py turns into images by itself (config.image_extensions under config.image_directories).
+AUTO_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".avif", ".svg"})
+_OVERSAMPLE_RE = re.compile(r"^(.*?)@\d+(?:\.\d+)?$")
+
+
+def is_auto_image(path) -> bool:
+    """Whether a path may define an image: an image file somewhere under an ``images`` folder."""
+    path = Path(path)
+    return path.suffix.lower() in AUTO_IMAGE_SUFFIXES and "images" in path.parts[:-1]
+
+
+def auto_image_name(relative: str) -> tuple[str, bool] | None:
+    """``images/a/Eileen Happy@2.png`` -> ("eileen happy", True); None for any other file."""
+    path = Path(relative)
+    if not relative.startswith("images/") or path.suffix.lower() not in AUTO_IMAGE_SUFFIXES:
+        return None
+    oversampled = _OVERSAMPLE_RE.match(path.stem)
+    stem = oversampled.group(1) if oversampled else path.stem
+    return " ".join(stem.lower().split()), bool(oversampled)
+
+
 MAX_COMPRESSED_INDEX = 64 * 1024 * 1024
 MAX_INDEX = 256 * 1024 * 1024
 MAX_ENTRIES = 1_000_000

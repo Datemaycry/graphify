@@ -15,6 +15,7 @@ Le script de recette utilise uniquement des données synthétiques dans un répe
 - Labels et menus nommés, appels et sauts statiques.
 - Appels, affichage et inclusion statiques d’écrans. `use` part de l’écran qui le contient. `source_file` et `source_location` situent l’instruction.
 - Références statiques d’images et de sons, fichiers libres ou entrées des index RPA-2.0 et RPA-3.0. L’identifiant d’une entrée inclut son chemin d’archive par rapport au corpus.
+- Images automatiques : sans instruction `image` pour le nom demandé, les fichiers `.png`, `.jpg`, `.jpeg`, `.webp`, `.avif` et `.svg` de `game/images/` (sous-dossiers et entrées RPA compris) définissent l’image par leur nom en minuscules ; un suffixe `@2` est une variante, écartée si le fichier simple existe. Une instruction `image` reste prioritaire : si elle n’est pas un chemin de fichier littéral, ou s’il s’agit d’une `layeredimage`, la référence pointe vers un nœud de déclaration (nom, fichier, ligne). Les chaînes de `add` et des boutons image des écrans sont suivies (chemin, ou nom d’image) ; les valeurs avec `[…]` ou `%s` sont `unverified`. Non pris en compte : `config.image_directories`, `config.image_extensions`, `renpy.image()` en Python, la sélection d’attributs de Ren’Py.
 - `renpy_unresolved_refs` décrit les références absentes, ambiguës ou reconnues comme dynamiques. Une référence non résolue ne crée aucun lien certain.
 
 ## Périmètre
