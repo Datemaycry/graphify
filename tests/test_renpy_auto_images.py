@@ -83,3 +83,13 @@ def test_adding_and_removing_an_image_file_refreshes_links_without_touching_scri
     graph = graph_of(root, *command)
     assert assets(graph) == {}
     assert not [n for n in graph["nodes"] if n.get("asset_kind")]
+
+
+def test_black_is_defined_by_renpy_and_leading_or_doubled_slashes_are_game_relative(tmp_path):
+    graph = graph_of(project(
+        tmp_path,
+        'screen s():\n    imagebutton idle "/gallery/close_idle.png" hover "//menu/icon.png"\n'
+        'label start:\n    scene black\n    show black\n    scene nowhere\n',
+        ["gallery/close_idle.png", "menu/icon.png"]))
+    assert set(resolved(graph)) == {"/gallery/close_idle.png", "//menu/icon.png"}
+    assert unresolved(graph) == {("nowhere", "absent"): []}

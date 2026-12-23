@@ -11118,7 +11118,8 @@ def _resolve_renpy_assets(
     @functools.cache
     def find(base: Path, written: str) -> tuple[list[dict], list[str]]:
         """Candidates and unreadable archives under the game's resource root."""
-        rel = normalize_asset_path(written)
+        # Ren'Py's loader collapses "//" and drops the leading "/": both stay game-relative (renpy/loader.py).
+        rel = normalize_asset_path(re.sub("/+", "/", written).lstrip("/"))
         if rel is None:
             return [], []
         found: list[dict] = []
@@ -11234,6 +11235,8 @@ def _resolve_renpy_assets(
                         for owner, decl in owners
                     ])
                     continue
+                elif name == "black":
+                    continue  # defined by Ren'Py itself (common/00definitions.rpy): nothing missing, no file
                 else:
                     automatic = True
                     extra = {"definition": "images_directory"}
