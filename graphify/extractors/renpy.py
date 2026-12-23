@@ -216,6 +216,8 @@ def extract_renpy(path: Path) -> dict:
     skip_indent: int | None = None  # indent of the foreign block being skipped
     screen_owner: str | None = None
     screen_python_indent: int | None = None
+    # Body of the label being read: does its last direct statement leave (jump/return)? If not, the script runs on.
+    flow: dict | None = None
     label_counts: dict[str, int] = {}
     # Open named menus: (indent of the `menu name:` line, context to restore).
     # Inside the block, statements belong to the menu node (its choices' jumps
@@ -308,6 +310,10 @@ def extract_renpy(path: Path) -> dict:
             skip_indent = None  # back at (or above) the opener's level: script again
             screen_owner = None
             screen_python_indent = None
+        runs_on = flow is not None and not flow["ended"]
+        if flow is not None and indent > flow["indent"]:  # top-level define/screen/init do not stop the script
+            flow["body"] = flow["body"] or indent
+            flow["ended"] = indent == flow["body"] and re.match(r"^(jump|return)\b", text) is not None
         if _PYTHON_BLOCK_RE.match(text) or _FOREIGN_BLOCK_RE.match(text):
             skip_indent = indent
             sm = _SCREEN_RE.match(text)
@@ -348,13 +354,15 @@ def extract_renpy(path: Path) -> dict:
                 seen_ids.add(nid)
                 nodes.append({"id": nid, "label": name, "file_type": "code",
                               "source_file": str_path, "source_location": f"L{lineno}",
-                              "_renpy_label": True})
+                              "_renpy_label": True, **({"_renpy_fallthrough": True} if runs_on else {})})
                 edges.append({"source": file_nid, "target": nid, "relation": "contains",
                               "confidence": "EXTRACTED", "source_file": str_path,
                               "source_location": f"L{lineno}", "weight": 1.0})
             if is_menu:
                 menu_stack.append((indent, current))
             current = nid
+            if not is_menu:
+                flow = {"indent": indent, "body": None, "ended": False}
             continue
 
         declaration = _IMAGE_DECL_RE.match(text)
