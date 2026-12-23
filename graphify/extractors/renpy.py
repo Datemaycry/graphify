@@ -26,7 +26,8 @@ labels in ``example`` blocks are real labels and are kept. ``style``,
 ``transform`` are not handled yet.
 
 Local names are qualified with the current global label. Left out on purpose: runtime targets of dynamic
-expressions, ``call ... from`` label creation and Python ``renpy.jump()`` calls.
+expressions (screen actions ``Jump``/``Call``/``Show`` with a literal name are
+read), ``call ... from`` label creation and Python ``renpy.jump()`` calls.
 
 Cross-file resolution cannot happen here (one file at a time). Label nodes use
 the defining file's stem (``_make_id(stem, name)``); a reference carries the
@@ -104,6 +105,9 @@ _BUTTON_LINE_RE = re.compile(
 _BUTTON_IMAGE_RE = re.compile(
     rf"(?<![\w\"'])(?:auto|ground|idle|hover|selected_idle|selected_hover|selected_insensitive|"
     rf"insensitive|background|foreground)\s+{_STR}")
+# Screen actions that transfer control or open a screen. A literal name is a reference; anything else is dynamic.
+_ACTION_RE = re.compile(r"""(?<![\w.])(Jump|Call|Show|ShowMenu|ToggleScreen|ShowTransient)\(\s*("[^"\\]*"|'[^'\\]*'|[^\s),][^),]*)""")
+_ACTIONS = {"Jump": ("calls", "renpy_jump"), "Call": ("calls", "renpy_call")}
 _SCENE_RE = re.compile(r"^scene\s+(.+?)\s*:?$")
 _SHOW_IMAGE_RE = re.compile(r"^show\s+(?!screen\b)(.+?)\s*:?$")
 _SCENE_STOP = frozenset({"at", "with", "as", "behind", "onlayer", "zorder", "expression"})
@@ -119,6 +123,16 @@ def _literal(token: str) -> str | None:
     """Value of a plain quoted literal (no escapes, no interpolation), else None."""
     body = token[1:-1]
     return None if "\\" in body or "[" in body or "{" in body else body
+
+
+def _in_string(line: str, at: int) -> bool:
+    quote = None
+    for ch in line[:at]:
+        if quote:
+            quote = None if ch == quote else quote
+        elif ch in "\"'":
+            quote = ch
+    return quote is not None
 
 
 def _scene_name(rest: str) -> str | None:
@@ -274,6 +288,16 @@ def extract_renpy(path: Path) -> dict:
                                 emit(screen_owner, use.group(1), "references_screen", "renpy_use_screen", lineno)
                             elif re.match(r"^use\s+expression\b", text):
                                 mark_dynamic(screen_owner, "renpy_use_screen", lineno)
+                            for action in _ACTION_RE.finditer(full):
+                                if _in_string(full, action.start()):
+                                    continue
+                                relation, context = _ACTIONS.get(action.group(1), ("references_screen", "renpy_show_screen"))
+                                token = action.group(2).strip()
+                                value = _literal(token) if token[0] in "\"'" else None
+                                if value is None:
+                                    mark_dynamic(screen_owner, context, lineno)
+                                elif value and not value.startswith("."):
+                                    emit(screen_owner, value, relation, context, lineno)
                             added = _ADD_RE.match(full)
                             if added:
                                 emit_displayable(screen_owner, added.group(1), "renpy_add", lineno)

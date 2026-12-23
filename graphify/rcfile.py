@@ -298,4 +298,4 @@ def cache_salt(path: Path | str) -> str | None:
     target = _active().get(suffix)
     if target:
         return f"language={target}"
-    return "renpy=4" if suffix == ".rpy" else None
+    return "renpy=5" if suffix == ".rpy" else None
