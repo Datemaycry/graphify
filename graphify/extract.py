@@ -10994,8 +10994,11 @@ def _resolve_renpy_label_targets(
         ref = {"name": e["renpy_target"], "relation": e.get("relation"),
                "context": e.get("context"), "line": e.get("source_location")}
         refs = src.setdefault("_renpy_refs", [])
-        if not any(r["name"] == ref["name"] and r["context"] == ref["context"] for r in refs):
-            refs.append(ref)
+        same = next((r for r in refs if r["name"] == ref["name"] and r["context"] == ref["context"]), None)
+        if same is None:
+            refs.append({**ref, **({"guarded": True} if e.get("guarded") else {})})
+        elif same.get("guarded") and not e.get("guarded"):
+            same.pop("guarded")  # also reached without the test: an absence would be a fault
 
     existing = {(e.get("source"), e.get("target"), e.get("context")) for e in keep}
     for n in all_nodes:
@@ -11090,6 +11093,22 @@ def _resolve_renpy_assets(
     archives: dict[Path, set[str] | None] = {}
     archive_signatures: dict[Path, str] = {}
 
+    @functools.cache
+    def files_under(base: Path) -> dict[str, str]:
+        """Lowercased relative path -> the file's path as written on disk."""
+        named: dict[str, str] = {}
+        for name in sorted(p.relative_to(base).as_posix() for p in base.rglob("*") if p.is_file()):
+            named.setdefault(name.lower(), name)
+        return named
+
+    @functools.cache
+    def loose_names(archive: Path) -> dict[str, str]:
+        """Lowercased inner path -> the path as written in the archive: like Ren'Py, capitals do not count."""
+        named: dict[str, str] = {}
+        for name in sorted(inner_paths(archive)):
+            named.setdefault(name.lower(), name)
+        return named
+
     def inner_paths(archive: Path) -> set[str]:
         if archive not in archives:
             try:
@@ -11125,6 +11144,8 @@ def _resolve_renpy_assets(
         found: list[dict] = []
         loose = base / rel
         try:
+            if not loose.is_file() and rel.lower() in files_under(base):
+                loose = base / files_under(base)[rel.lower()]
             if loose.is_file() and loose.resolve().is_relative_to(base.resolve()):
                 shown = loose.resolve().relative_to(root.resolve()).as_posix()
                 found.append({"id": _make_id(shown), "label": rel, "source_file": str(loose),
@@ -11136,13 +11157,14 @@ def _resolve_renpy_assets(
             paths = inner_paths(archive)
             if archives[archive] is None:
                 unreadable.append(os.path.relpath(archive, root).replace(os.sep, "/"))
-            if rel in paths:
+            inner = rel if rel in paths else loose_names(archive).get(rel.lower())
+            if inner is not None:
                 archive_rel = archive.relative_to(base).as_posix()
                 if archive not in archive_signatures:
                     archive_signatures[archive] = rpa_index_signature(inner_paths(archive))
                 identity = os.path.relpath(archive, root).replace(os.sep, "/")
-                found.append({"id": _make_id("rpa", identity, rel), "label": rel, "source_file": str(archive),
-                              "file_type": "document", "rpa_archive": archive_rel, "rpa_path": rel,
+                found.append({"id": _make_id("rpa", identity, inner), "label": rel, "source_file": str(archive),
+                              "file_type": "document", "rpa_archive": archive_rel, "rpa_path": inner,
                               "_rpa_index_signature": archive_signatures[archive]})
         suffix = Path(rel).suffix.lower()
         for asset in found:

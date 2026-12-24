@@ -125,6 +125,16 @@ def _literal(token: str) -> str | None:
     return None if "\\" in body or "[" in body or "{" in body else body
 
 
+def _built(rest: str) -> bool:
+    """The text goes on: ``"a_" + x``, ``"a_%s" % x``, ``"a_{}".format(x)``. The quoted part alone is not the name."""
+    return rest.lstrip().startswith(("+", "%", "."))
+
+
+# A jump behind a test that the target exists is the game's own answer to its absence.
+_GUARD_RE = re.compile(r"^(?:if|elif)\s+renpy\.(?:loadable|has_label)\s*\(.*:$")
+_PARTIAL_PLAYBACK_RE = re.compile(r"^<[^<>]*>")
+
+
 def _in_string(line: str, at: int) -> bool:
     quote = None
     for ch in line[:at]:
@@ -222,6 +232,7 @@ def extract_renpy(path: Path) -> dict:
     # Open named menus: (indent of the `menu name:` line, context to restore).
     # Inside the block, statements belong to the menu node (its choices' jumps
     # leave from it); at or below its indent, back to the enclosing context.
+    guard: int | None = None  # indent of the `if renpy.loadable(...)` being read
     menu_stack: list[tuple[int, str]] = []
     images: list[dict] = []  # static `image name = "path"` declarations of this file
     dynamic_refs: dict[str, list[dict]] = {}
@@ -232,8 +243,8 @@ def extract_renpy(path: Path) -> dict:
             "context": context, "line": f"L{line}", "candidates": [],
         })
 
-    def emit(source: str, name: str, relation: str, context: str, line: int) -> None:
-        key = (source, name, context)
+    def emit(source: str, name: str, relation: str, context: str, line: int, guarded: bool = False) -> None:
+        key = (source, name, context, guarded)
         if context in RENPY_REF_CONTEXTS and key in seen_edges:
             return
         seen_edges.add(key)
@@ -241,10 +252,11 @@ def extract_renpy(path: Path) -> dict:
         edges.append({"source": source, "target": placeholder,
                       "relation": relation, "confidence": "EXTRACTED",
                       "source_file": str_path, "source_location": f"L{line}",
-                      "context": context, "renpy_target": name, "weight": 1.0})
+                      "context": context, "renpy_target": name, "weight": 1.0,
+                      **({"guarded": True} if guarded else {})})
 
-    def emit_displayable(source: str, token: str, context: str, line: int) -> None:
-        value = _literal(token)
+    def emit_displayable(source: str, token: str, context: str, line: int, built: bool = False) -> None:
+        value = None if built else _literal(token)
         if value is None or "%" in value:
             mark_dynamic(source, context, line)
         elif value and not value.startswith("#"):  # "#rrggbb" is a solid colour
@@ -295,17 +307,18 @@ def extract_renpy(path: Path) -> dict:
                                     continue
                                 relation, context = _ACTIONS.get(action.group(1), ("references_screen", "renpy_show_screen"))
                                 token = action.group(2).strip()
-                                value = _literal(token) if token[0] in "\"'" else None
+                                value = _literal(token) if token[0] in "\"'" and not _built(full[action.end():]) else None
                                 if value is None:
                                     mark_dynamic(screen_owner, context, lineno)
                                 elif value and not value.startswith("."):
                                     emit(screen_owner, value, relation, context, lineno)
                             added = _ADD_RE.match(full)
                             if added:
-                                emit_displayable(screen_owner, added.group(1), "renpy_add", lineno)
+                                emit_displayable(screen_owner, added.group(1), "renpy_add", lineno, _built(full[added.end():]))
                             elif _BUTTON_LINE_RE.match(text):
                                 for button in _BUTTON_IMAGE_RE.finditer(full):
-                                    emit_displayable(screen_owner, button.group(1), "renpy_imagebutton", lineno)
+                                    emit_displayable(screen_owner, button.group(1), "renpy_imagebutton", lineno,
+                                                 _built(full[button.end():]))
                 continue  # inside a foreign-language block, never a Ren'Py statement
             skip_indent = None  # back at (or above) the opener's level: script again
             screen_owner = None
@@ -330,6 +343,10 @@ def extract_renpy(path: Path) -> dict:
                                   "source_location": f"L{lineno}", "weight": 1.0})
             continue
 
+        if guard is not None and indent <= guard:
+            guard = None
+        if _GUARD_RE.match(text):
+            guard = indent
         while menu_stack and indent <= menu_stack[-1][0]:
             current = menu_stack.pop()[1]
 
@@ -401,7 +418,11 @@ def extract_renpy(path: Path) -> dict:
             if context in RENPY_IMAGE_CONTEXTS:
                 name = _scene_name(m.group(1))
             elif context == "renpy_play":
-                name = _literal(m.group(1))
+                name = None if _built(full[m.end(1):]) else _literal(m.group(1))
+                if name:
+                    name = _PARTIAL_PLAYBACK_RE.sub("", name)
+                    if not name:
+                        break  # "<silence 1.5>": nothing to look for
             else:
                 name = m.group(1)
                 if context in RENPY_REF_CONTEXTS and name.startswith("."):
@@ -416,7 +437,7 @@ def extract_renpy(path: Path) -> dict:
         if target is None:
             continue
         name, relation, context = target
-        emit(current, name, relation, context, lineno)
+        emit(current, name, relation, context, lineno, guard is not None and context in ("renpy_jump", "renpy_call"))
 
     if images:
         nodes[0]["_renpy_images"] = images
