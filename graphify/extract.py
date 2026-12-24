@@ -11144,8 +11144,10 @@ def _resolve_renpy_assets(
         found: list[dict] = []
         loose = base / rel
         try:
-            if not loose.is_file() and rel.lower() in files_under(base):
-                loose = base / files_under(base)[rel.lower()]
+            # Windows answers to any capitals: the name kept is the one on disk, on every system.
+            named = files_under(base)
+            if rel.lower() in named and not (loose.is_file() and rel in named.values()):
+                loose = base / named[rel.lower()]
             if loose.is_file() and loose.resolve().is_relative_to(base.resolve()):
                 shown = loose.resolve().relative_to(root.resolve()).as_posix()
                 found.append({"id": _make_id(shown), "label": rel, "source_file": str(loose),

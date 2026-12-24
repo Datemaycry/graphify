@@ -50,4 +50,5 @@ def test_a_jump_behind_an_existence_test_is_marked_as_guarded(tmp_path):
 def test_capitals_do_not_count_for_a_loose_file_on_any_system(tmp_path):
     graph = graph_of(project(tmp_path, 'label start:\n    play music "audio/Theme.mp3"\n', ["audio/theme.mp3"]))
     assert set(assets(graph)) == {"audio/Theme.mp3"}
+    assert [n["source_file"] for n in graph["nodes"] if n.get("asset_kind")] == ["game/audio/theme.mp3"]
     assert not unresolved(graph)
